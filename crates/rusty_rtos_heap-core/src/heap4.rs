@@ -1001,11 +1001,14 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             let Some((next, raw)) = self.header(block) else {
                 break;
             };
-            count = count.wrapping_add(1);
-            let size = raw & !Self::ALLOCATED_BIT;
-            if size > largest {
-                largest = size;
+            // A free block has the bit clear, so one that does not is where a
+            // corrupt list stops meaning anything -- and testing the bit is
+            // cheaper than masking it off every size.
+            if (raw & Self::ALLOCATED_BIT) != 0 {
+                break;
             }
+            count = count.wrapping_add(1);
+            largest = largest.max(raw);
             block = next;
         }
         (count, largest)
