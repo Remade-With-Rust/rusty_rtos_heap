@@ -191,6 +191,9 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     } else {
         u64::MAX
     };
+    /// The low offset bits no header has set: headers start on `ALIGN`, and a
+    /// word load only cares about the bits below the word.
+    const MISALIGNED: usize = ALIGN.saturating_sub(1) & Self::WORD.saturating_sub(1);
     /// The geometry must be one this file can actually store.
     ///
     /// `STRUCT_SIZE` is what `alloc` adds to reach the payload and
@@ -274,7 +277,11 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         // The bound above is the proof; the lint cannot see it.
         #[allow(clippy::cast_possible_truncation)]
         let index = offset as usize;
-        index
+        // Every header starts on `ALIGN`, so this clears bits that are already
+        // clear -- and it is what lets the compiler KNOW that. Without it a
+        // stored word is four byte loads, three shifts and three ors on a part
+        // that does not do misaligned loads; with it, one `lw`.
+        index & !Self::MISALIGNED
     }
 
     /// Both words of one header.
