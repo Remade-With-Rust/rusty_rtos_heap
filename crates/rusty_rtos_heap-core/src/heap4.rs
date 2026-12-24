@@ -136,9 +136,9 @@ pub struct Heap4<const N: usize, const ALIGN: usize, const LINK: usize> {
     /// arena in the C, so it is a field here and never an offset — which
     /// also makes its coalescing test false by construction, exactly as an
     /// arbitrary static address makes it false there.
-    start_next: u64,
+    start_next: usize,
     /// The offset of `pxEnd`, which *is* in the arena.
-    end: u64,
+    end: usize,
     /// `xFreeBytesRemaining`.
     free_bytes: usize,
     /// `xMinimumEverFreeBytesRemaining`.
@@ -183,13 +183,21 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     const NARROW: bool = Self::WORD == size_of::<u32>();
     /// `heapBLOCK_ALLOCATED_BITMASK`: the top bit of the stored size word.
     /// Which bit that IS depends on how wide the word is.
-    const ALLOCATED_BIT: u64 = if Self::NARROW { 1 << 31 } else { 1 << 63 };
+    ///
+    /// A register here is a `usize`, so for the eight-byte word it is the top
+    /// bit of THAT: bit 63 on the oracle's host, as `heap_4.c` has it, and bit
+    /// 31 where a 32-bit part is asked to model the wide geometry.
+    const ALLOCATED_BIT: usize = if Self::NARROW {
+        1 << 31
+    } else {
+        1 << (usize::BITS - 1)
+    };
     /// The "no such block" link -- an all-ones stored word, which no offset
     /// into a region of `N` can equal.
-    const NONE: u64 = if Self::NARROW {
-        u32::MAX as u64
+    const NONE: usize = if Self::NARROW {
+        u32::MAX as usize
     } else {
-        u64::MAX
+        usize::MAX
     };
     /// The low offset bits no header has set: headers start on `ALIGN`, and a
     /// word load only cares about the bits below the word.
@@ -229,68 +237,53 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     }
 
     // ---- the header, read and written where the C keeps it -------------
+    //
+    // Offsets and sizes are `usize` in registers and `WORD` bytes in the
+    // arena. They used to be `u64` in both, which is one register on the
+    // oracle's host and a register PAIR on every part this ships to: each
+    // add was an add, a compare and a carry, and each comparison was two.
+    // `usize` is what the C holds them in (`size_t`, and a pointer).
 
-    /// Both header words in ONE bounds-checked read.
-    ///
-    /// The free-list walk asks every block for its size and then its next
-    /// pointer, which as two separate accessors is two `try_from`s, four
-    /// saturating adds, two range checks and two `copy_from_slice`s for
-    /// one 16-byte header that is contiguous in memory. Reading the header
-    /// once per visit is the same move the kernel's list work made — "each
-    /// node is read once per call" — and for the same reason: the work
-    /// removed is not the load, it is everything wrapped around the load.
-    ///
-    /// `get` rather than indexing, and a fixed-size destination, so the
-    /// compiler sees one length it can check instead of two it cannot.
-    /// A byte offset as an index into the arena.
-    ///
-    /// **This narrowing is 14.5% of the run on a 32-bit target and free on a
-    /// 64-bit one**, which is why it is a function with an argument rather
-    /// than a `try_from` repeated three times. Measured on `bench/heap4-ir`
-    /// built for `i686-unknown-linux-gnu`: `convert/num.rs` costs 38.46
-    /// instructions per operation there and 1.79 on the host, and removing
-    /// the check took the arm from 265.41 to 245.16 Ir/op — **-7.6%**, with
-    /// the checksum and both operation counts unmoved.
-    ///
-    /// A host measurement cannot see this at all. `usize::try_from(u64)` is
-    /// a no-op where `usize` is 64 bits, so the same probe on x86-64
-    /// measured **byte-identical**. Every Kairos target is 32-bit; the host
-    /// is the machine where the suspect is not at the scene.
-    ///
-    /// # Why the cast is exact
-    ///
-    /// Every offset this module forms is bounded by the arena: it comes
-    /// from a [`Block`], whose `offset` is a `u32`, or from arithmetic over
-    /// such offsets and sizes that the arena already bounds. `N` is a
-    /// `usize`, so an in-range offset fits a `usize` on any target.
+    /// An offset as an index into the arena, on its word.
     ///
     /// The `debug_assert` is the invariant under test rather than in a
-    /// comment — and the `.get(..)` every caller performs on the result is
-    /// the second line: a truncated index would be refused there unless it
-    /// happened to land in range, which is exactly the case the assertion
-    /// covers.
-    fn index_of(offset: u64) -> usize {
+    /// comment, and the `.get(..)` every caller performs on the result is the
+    /// second line: an offset past the arena is refused there.
+    fn index_of(offset: usize) -> usize {
         debug_assert!(
-            offset <= u64::try_from(N).unwrap_or(u64::MAX),
+            offset <= N,
             "an offset past the arena reached index_of; the caller failed to bound it"
         );
-        // The bound above is the proof; the lint cannot see it.
-        #[allow(clippy::cast_possible_truncation)]
-        let index = offset as usize;
         // Every header starts on `ALIGN`, so this clears bits that are already
         // clear -- and it is what lets the compiler KNOW that. Without it a
         // stored word is four byte loads, three shifts and three ors on a part
         // that does not do misaligned loads; with it, one `lw`.
-        index & !Self::MISALIGNED
+        offset & !Self::MISALIGNED
     }
 
-    /// Both words of one header.
+    /// A stored eight-byte word as a register.
     ///
-    /// The stored width follows [`Heap4::WORD`], so a 32-bit geometry reads
-    /// two `u32`s and a 64-bit one reads two `u64`s. [`Heap4::NARROW`] is a
+    /// Exact where `usize` is eight bytes. Where it is four, nothing this file
+    /// stores has a high half, so a word that does is corrupt: it becomes the
+    /// all-ones word, which is past any arena, rather than being cut down to
+    /// something that might land in one.
+    fn narrowed(word: u64) -> usize {
+        usize::try_from(word).unwrap_or(usize::MAX)
+    }
+
+    /// Both words of one header, in ONE bounds-checked read.
+    ///
+    /// The free-list walk asks every block for its size and then its next
+    /// pointer, which as two separate accessors is two ranges, two checks and
+    /// two copies for one header that is contiguous in memory. Reading it once
+    /// per visit is the same move the kernel's list work made, and for the
+    /// same reason: the work removed is not the load, it is everything wrapped
+    /// around the load.
+    ///
+    /// The stored width follows [`Heap4::WORD`]. [`Heap4::NARROW`] is a
     /// `const`, so only one arm survives monomorphisation -- the branch is
     /// not paid for at run time.
-    fn header_of(&self, offset: u64) -> (u64, u64) {
+    fn header_of(&self, offset: usize) -> (usize, usize) {
         let base = Self::index_of(offset);
         let Some(rest) = self.store.0.get(base..) else {
             return (0, 0);
@@ -306,8 +299,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
                 return (0, 0);
             };
             (
-                u64::from(u32::from_ne_bytes(*next)),
-                u64::from(u32::from_ne_bytes(*size)),
+                u32::from_ne_bytes(*next) as usize,
+                u32::from_ne_bytes(*size) as usize,
             )
         } else {
             let Some(bytes) = rest.first_chunk::<{ 2 * size_of::<u64>() }>() else {
@@ -319,11 +312,14 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             let Some(size) = bytes.last_chunk::<{ size_of::<u64>() }>() else {
                 return (0, 0);
             };
-            (u64::from_ne_bytes(*next), u64::from_ne_bytes(*size))
+            (
+                Self::narrowed(u64::from_ne_bytes(*next)),
+                Self::narrowed(u64::from_ne_bytes(*size)),
+            )
         }
     }
 
-    fn read_word(&self, offset: u64, word: usize) -> u64 {
+    fn read_word(&self, offset: usize, word: usize) -> usize {
         let (next, size) = self.header_of(offset);
         if word == 0 { next } else { size }
     }
@@ -333,7 +329,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// See [`Heap4::header_of`] for why this is worth a function of its own:
     /// what it removes is not the store, it is the offset conversion, the
     /// range and the chunk split that each single-word write repeats.
-    fn set_header(&mut self, offset: u64, next: u64, size: u64) {
+    fn set_header(&mut self, offset: usize, next: usize, size: usize) {
         let base = Self::index_of(offset);
         let Some(rest) = self.store.0.get_mut(base..) else {
             return;
@@ -355,15 +351,15 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
                 return;
             };
             if let Some(slot) = header.first_chunk_mut::<{ size_of::<u64>() }>() {
-                *slot = next.to_ne_bytes();
+                *slot = (next as u64).to_ne_bytes();
             }
             if let Some(slot) = header.last_chunk_mut::<{ size_of::<u64>() }>() {
-                *slot = size.to_ne_bytes();
+                *slot = (size as u64).to_ne_bytes();
             }
         }
     }
 
-    fn write_word(&mut self, offset: u64, word: usize, value: u64) {
+    fn write_word(&mut self, offset: usize, word: usize, value: usize) {
         let base = Self::index_of(offset);
         let Some(rest) = self.store.0.get_mut(base..) else {
             return;
@@ -385,7 +381,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             let Some(header) = rest.first_chunk_mut::<{ 2 * size_of::<u64>() }>() else {
                 return;
             };
-            let bytes = value.to_ne_bytes();
+            let bytes = (value as u64).to_ne_bytes();
             if word == 0 {
                 if let Some(slot) = header.first_chunk_mut::<{ size_of::<u64>() }>() {
                     *slot = bytes;
@@ -397,42 +393,41 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     }
 
     /// `pxBlock->pxNextFreeBlock`.
-    fn next_of(&self, offset: u64) -> u64 {
+    fn next_of(&self, offset: usize) -> usize {
         self.read_word(offset, 0)
     }
 
-    fn set_next(&mut self, offset: u64, value: u64) {
+    fn set_next(&mut self, offset: usize, value: usize) {
         self.write_word(offset, 0, value);
     }
 
     /// `pxBlock->xBlockSize`, allocated bit included.
-    fn raw_size_of(&self, offset: u64) -> u64 {
+    fn raw_size_of(&self, offset: usize) -> usize {
         self.read_word(offset, 1)
     }
 
-    fn set_raw_size(&mut self, offset: u64, value: u64) {
+    fn set_raw_size(&mut self, offset: usize, value: usize) {
         self.write_word(offset, 1, value);
     }
 
     /// The block's size with the allocated bit masked off.
-    fn size_of(&self, offset: u64) -> u64 {
+    fn size_of(&self, offset: usize) -> usize {
         self.raw_size_of(offset) & !Self::ALLOCATED_BIT
     }
 
     /// `heapBLOCK_IS_ALLOCATED`.
-    fn is_allocated(&self, offset: u64) -> bool {
+    fn is_allocated(&self, offset: usize) -> bool {
         (self.raw_size_of(offset) & Self::ALLOCATED_BIT) != 0
     }
 
-    /// `xStart.pxNextFreeBlock` or `pxIterator->pxNextFreeBlock`, with
     /// Set the link of `iterator`, with `Self::NONE` standing for the `xStart`
     /// sentinel that lives outside the arena.
     ///
-    /// An offset rather than an `Option<u64>`: a `u64` has no niche, so the
-    /// option is two words and the walks that carry one wrote both of them
+    /// An offset rather than an `Option<usize>`: a `usize` has no niche, so
+    /// the option is two words and the walks that carry one wrote both of them
     /// on every node they passed. `NONE` is already the arena's "nothing",
-    /// and it is `u64::MAX`, which no offset into a region of `N` reaches.
-    fn set_next_from(&mut self, iterator: u64, value: u64) {
+    /// and it is all ones, which no offset into a region of `N` reaches.
+    fn set_next_from(&mut self, iterator: usize, value: usize) {
         if iterator == Self::NONE {
             self.start_next = value;
         } else {
@@ -456,22 +451,21 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         // here — which is why the differential's C side declares its own
         // `ucHeap` with `configAPPLICATION_ALLOCATED_HEAP` and aligns it.
         let total = N;
-        let start_address: u64 = 0;
+        let start_address = 0usize;
 
         // `uxEndAddress = uxStartAddress + xTotalHeapSize - xHeapStructSize`,
         // then aligned DOWN.
         let raw_end = total.saturating_sub(Self::STRUCT_SIZE);
         let mask = ALIGN.saturating_sub(1);
-        let end_address = raw_end & !mask;
-        let end = end_address as u64;
+        let end = raw_end & !mask;
 
         self.end = end;
         self.set_raw_size(end, 0);
         self.set_next(end, Self::NONE);
 
         // One free block covering everything up to `pxEnd`.
-        let first_size = end_address.saturating_sub(start_address as usize);
-        self.set_raw_size(start_address, first_size as u64);
+        let first_size = end.saturating_sub(start_address);
+        self.set_raw_size(start_address, first_size);
         self.set_next(start_address, end);
         self.start_next = start_address;
 
@@ -527,7 +521,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         }
 
         let mask = ALIGN.saturating_sub(1);
-        let mut previous_end: Option<u64> = None;
+        let mut previous_end: Option<usize> = None;
         let mut total = 0usize;
 
         for region in regions {
@@ -548,9 +542,6 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             {
                 return Err(Error::InvalidArgument);
             }
-
-            let start = start as u64;
-            let end = end as u64;
 
             // Increasing start addresses, which the C asserts rather than sorts.
             if let Some(previous) = previous_end {
@@ -574,7 +565,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
                 Some(previous) => self.set_next(previous, start),
             }
 
-            total = total.saturating_add(block_size as usize);
+            total = total.saturating_add(block_size);
             previous_end = Some(end);
             self.end = end;
         }
@@ -605,7 +596,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         let size = align_up(with_header, ALIGN);
         // `heapBLOCK_SIZE_IS_VALID`: the top bit is the allocated flag, so
         // a request that reaches it is refused rather than mis-tagged.
-        if (size as u64 & Self::ALLOCATED_BIT) != 0 {
+        if (size & Self::ALLOCATED_BIT) != 0 {
             return None;
         }
 
@@ -624,7 +615,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             // walk stops on is the link the unlink below needs, so the loop
             // hands it out rather than making the caller read it again.
             let (next, raw) = self.header_of(block);
-            if (raw & !Self::ALLOCATED_BIT) >= size as u64 || next == Self::NONE {
+            if (raw & !Self::ALLOCATED_BIT) >= size || next == Self::NONE {
                 break next;
             }
             previous = block;
@@ -642,25 +633,25 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         // stopped on its first block and `previous` is still `NONE`, because
         // `block` started at `start_next`.
         let chosen = block;
-        let user = chosen.saturating_add(Self::STRUCT_SIZE as u64);
+        let user = chosen.saturating_add(Self::STRUCT_SIZE);
 
         // Split only when the remainder is STRICTLY larger than the
         // minimum — an equal remainder is left attached, which is the line
         // that decides how fragmented the heap gets.
         let chosen_size = self.size_of(chosen);
-        let remainder = chosen_size.saturating_sub(size as u64);
+        let remainder = chosen_size.saturating_sub(size);
         // Unlinking and splitting both write `previous`'s link, and the
         // split's answer wins: done in sequence the first store was dead on
         // every allocation that split, which is most of them. One link, one
         // answer, one store.
-        if remainder > Self::MINIMUM_BLOCK_SIZE as u64 {
-            let new_block = chosen.saturating_add(size as u64);
+        if remainder > Self::MINIMUM_BLOCK_SIZE {
+            let new_block = chosen.saturating_add(size);
             // The remainder takes the chosen block's place in the list, so it
             // gets both words at once. Its successor is `after`, which the
             // walk broke with -- reading it back would be a header read to
             // recover a register.
             self.set_header(new_block, after, remainder);
-            self.set_raw_size(chosen, size as u64);
+            self.set_raw_size(chosen, size);
             self.set_next_from(previous, new_block);
         } else {
             // Nothing split off, so `previous` points past the chosen block.
@@ -689,7 +680,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         // Wrapping: the chosen block came out of the free list, so its
         // size is part of this total -- and `alloc` refused anything larger
         // than the total before it started walking.
-        self.free_bytes = self.free_bytes.wrapping_sub(taken as usize);
+        self.free_bytes = self.free_bytes.wrapping_sub(taken);
         if self.free_bytes < self.minimum_ever_free {
             self.minimum_ever_free = self.free_bytes;
         }
@@ -705,7 +696,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         self.set_raw_size(chosen, self.raw_size_of(chosen) | Self::ALLOCATED_BIT);
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
-        self.set_next(chosen, u64::from(generation));
+        self.set_next(chosen, generation as usize);
         // Wrapping, as `xNumberOfSuccessfulAllocations++` does: a `usize`
         // counting allocations cannot reach its top, and saturating spent a
         // conditional move on every one that happens to guard the one that
@@ -746,8 +737,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     ///   offset that was never allocated), or it has been reallocated since
     ///   this [`Block`] was handed out.
     pub fn free(&mut self, block: Block) -> Result<()> {
-        let user = block.offset();
-        let Some(link) = user.checked_sub(Self::STRUCT_SIZE as u64) else {
+        let user = block.offset as usize;
+        let Some(link) = user.checked_sub(Self::STRUCT_SIZE) else {
             return Err(Error::InvalidArgument);
         };
         // `heapVALIDATE_BLOCK_POINTER`, and then the part it does not do.
@@ -759,9 +750,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         // panics. `None` then means "no alignment to be on", which is not an
         // offset this allocator could have produced either -- so both arms of
         // the comparison refuse, which is the answer wanted.
-        if link.saturating_add(Self::STRUCT_SIZE as u64) > N as u64
-            || link.checked_rem(ALIGN as u64) != Some(0)
-        {
+        if link.saturating_add(Self::STRUCT_SIZE) > N || link.checked_rem(ALIGN) != Some(0) {
             return Err(Error::InvalidArgument);
         }
         // One read serves both checks: the allocated bit is in the size
@@ -775,7 +764,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         if (raw & Self::ALLOCATED_BIT) == 0 {
             return Err(Error::Gone);
         }
-        if stored != u64::from(block.generation()) {
+        if stored != block.generation as usize {
             return Err(Error::Gone);
         }
         self.free_at(link);
@@ -806,12 +795,15 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// * [`Error::Gone`] — the block is not allocated, which is a double free
     ///   or an offset that was never allocated.
     pub fn free_raw(&mut self, offset: u64) -> Result<()> {
-        let Some(link) = offset.checked_sub(Self::STRUCT_SIZE as u64) else {
+        // An address this target cannot hold is not one this heap handed out,
+        // so the narrowing is one of the range checks.
+        let Some(link) = usize::try_from(offset)
+            .ok()
+            .and_then(|user| user.checked_sub(Self::STRUCT_SIZE))
+        else {
             return Err(Error::InvalidArgument);
         };
-        if link.saturating_add(Self::STRUCT_SIZE as u64) > N as u64
-            || link.checked_rem(ALIGN as u64) != Some(0)
-        {
+        if link.saturating_add(Self::STRUCT_SIZE) > N || link.checked_rem(ALIGN) != Some(0) {
             return Err(Error::InvalidArgument);
         }
         if !self.is_allocated(link) {
@@ -822,7 +814,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     }
 
     /// The part of `vPortFree` after the checks, shared by both entry points.
-    fn free_at(&mut self, link: u64) {
+    fn free_at(&mut self, link: usize) {
         // `heapFREE_BLOCK`. The size with the allocated bit cleared is what
         // gets written back, what the free total grows by, and what the
         // insert starts its coalesce from -- one number, read once.
@@ -830,7 +822,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         self.set_raw_size(link, size);
         // Wrapping: this counts bytes of an arena of `N`, so it cannot
         // pass the top of a `usize`.
-        self.free_bytes = self.free_bytes.wrapping_add(size as usize);
+        self.free_bytes = self.free_bytes.wrapping_add(size);
         self.insert_into_free_list(link, size);
         // Wrapping; see `alloc`.
         self.frees = self.frees.wrapping_add(1);
@@ -848,7 +840,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// header in a local instead is the same move as the walk in `alloc`,
     /// and the reason is the same: what it removes is not the load, it is
     /// everything wrapped around the load.
-    fn insert_into_free_list(&mut self, block: u64, size: u64) {
+    fn insert_into_free_list(&mut self, block: usize, size: usize) {
         let mut insert = block;
         // The caller has just read this -- it is the size it wrote back when
         // it cleared the allocated bit.
@@ -861,7 +853,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         // header to advance -- `next_of` is `header_of` with the size half
         // discarded -- and the node it read last is exactly the `previous`
         // the coalesce below wants a size for. So it keeps it.
-        let mut previous_size = 0u64;
+        let mut previous_size = 0usize;
         let mut next = self.start_next;
         while next < insert {
             iterator = next;
@@ -985,7 +977,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         let mut block = self.start_next;
         while block != Self::NONE && block != self.end {
             count = count.saturating_add(1);
-            let size = self.size_of(block) as usize;
+            let size = self.size_of(block);
             if size > largest {
                 largest = size;
             }
