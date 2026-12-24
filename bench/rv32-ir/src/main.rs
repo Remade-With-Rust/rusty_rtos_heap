@@ -307,7 +307,9 @@ fn address_rows() {
             let cell = &mut held[(r % 48) as usize];
             if cell.is_null() {
                 *cell = c_malloc(&mut h, (1 + (r / 48) % 600) as usize);
-                t = mix(t, (*cell as u32).wrapping_sub(base));
+                // Relative to the arena, and NULL stays NULL: an anchor must
+                // not move because the linker put the arena somewhere else.
+                t = mix(t, if cell.is_null() { 1 } else { *cell as u32 - base });
             } else {
                 t = mix(t, c_free(&mut h, *cell));
                 *cell = core::ptr::null_mut();
