@@ -206,3 +206,18 @@ fn the_request_is_what_gets_rounded() {
     );
     assert_eq!(heap.alloc(ALIGN), Some(2 * ALIGN as u64));
 }
+
+/// Every offset is a multiple of `ALIGN`, and so is the address it names.
+#[test]
+fn every_address_is_on_the_port_alignment() {
+    fn check<const N: usize>() {
+        let mut heap: Heap1<N, 8> = Heap1::new();
+        for wanted in [1usize, 7, 40] {
+            let offset = heap.alloc(wanted).expect("room");
+            let at = heap.address_of(offset).expect("in the arena");
+            assert_eq!(at.as_ptr() as usize % 8, 0, "N = {N}, {wanted} bytes");
+        }
+    }
+    check::<1024>();
+    check::<1021>();
+}

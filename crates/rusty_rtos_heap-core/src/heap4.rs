@@ -41,6 +41,8 @@ use core::mem::size_of;
 
 use rusty_rtos_core::error::{Error, Result};
 
+use crate::arena::Arena;
+
 const fn align_up(value: usize, align: usize) -> usize {
     let mask = align.saturating_sub(1);
     value.saturating_add(mask) & !mask
@@ -129,7 +131,7 @@ impl Region {
 #[derive(Debug)]
 pub struct Heap4<const N: usize, const ALIGN: usize, const LINK: usize> {
     /// The arena. Block headers live inside it, where the C puts them.
-    store: [u8; N],
+    store: Arena<N>,
     /// `xStart.pxNextFreeBlock`. `xStart` itself is a static outside the
     /// arena in the C, so it is a field here and never an offset — which
     /// also makes its coalescing test false by construction, exactly as an
@@ -211,7 +213,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         // where it is used, so an unused one would refuse nothing.
         let () = Self::GEOMETRY_FITS;
         Self {
-            store: [0; N],
+            store: Arena([0; N]),
             start_next: Self::NONE,
             end: Self::NONE,
             next_generation: 1,
@@ -283,7 +285,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// not paid for at run time.
     fn header_of(&self, offset: u64) -> (u64, u64) {
         let base = Self::index_of(offset);
-        let Some(rest) = self.store.get(base..) else {
+        let Some(rest) = self.store.0.get(base..) else {
             return (0, 0);
         };
         if Self::NARROW {
@@ -326,7 +328,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// range and the chunk split that each single-word write repeats.
     fn set_header(&mut self, offset: u64, next: u64, size: u64) {
         let base = Self::index_of(offset);
-        let Some(rest) = self.store.get_mut(base..) else {
+        let Some(rest) = self.store.0.get_mut(base..) else {
             return;
         };
         if Self::NARROW {
@@ -356,7 +358,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
 
     fn write_word(&mut self, offset: u64, word: usize, value: u64) {
         let base = Self::index_of(offset);
-        let Some(rest) = self.store.get_mut(base..) else {
+        let Some(rest) = self.store.0.get_mut(base..) else {
             return;
         };
         if Self::NARROW {
@@ -916,7 +918,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         if index >= N {
             return None;
         }
-        core::ptr::NonNull::new(self.store.as_mut_ptr().wrapping_add(index))
+        core::ptr::NonNull::new(self.store.0.as_mut_ptr().wrapping_add(index))
     }
 
     /// The inverse, for `free`: the offset of a pointer this heap handed
@@ -926,7 +928,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// `None` makes it a refusal rather than a corrupted free list.
     #[must_use]
     pub fn offset_of(&self, pointer: *const u8) -> Option<u64> {
-        let base = self.store.as_ptr() as usize;
+        let base = self.store.0.as_ptr() as usize;
         let address = pointer as usize;
         if address < base || address >= base.saturating_add(N) {
             return None;

@@ -214,3 +214,27 @@ fn free_raw_catches_a_double_free_but_not_a_stale_one() {
     );
     assert_eq!(heap.free(third), Ok(()));
 }
+
+/// An aligned offset has to be an aligned ADDRESS.
+///
+/// `heap_4.c` aligns `ucHeap`'s start at run time. This heap calls offset 0
+/// the aligned base, which is true only if the arena is actually on the
+/// boundary -- and nothing said so: the field sat wherever the struct's
+/// layout put it, which for an arena length that is not a multiple of eight
+/// is an odd address.
+#[test]
+fn every_address_is_on_the_port_alignment() {
+    fn check<const N: usize>() {
+        let mut heap: Heap4<N, ALIGN, LINK> = Heap4::new();
+        for wanted in [1usize, 7, 40] {
+            let block = heap.alloc(wanted).expect("room");
+            let at = heap.address_of(block.offset()).expect("in the arena");
+            assert_eq!(at.as_ptr() as usize % ALIGN, 0, "N = {N}, {wanted} bytes");
+            assert_eq!(heap.offset_of(at.as_ptr()), Some(block.offset()));
+        }
+    }
+    check::<1024>();
+    check::<1021>();
+    check::<1022>();
+    check::<1023>();
+}

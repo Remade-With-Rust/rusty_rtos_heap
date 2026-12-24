@@ -16,6 +16,7 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+mod arena;
 pub mod heap1;
 /// `heap_3.c`: the platform's allocator behind the family's heap surface.
 ///

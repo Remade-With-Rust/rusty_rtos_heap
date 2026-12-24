@@ -32,6 +32,8 @@
 
 use rusty_rtos_core::error::{Error, Result};
 
+use crate::arena::Arena;
+
 /// `heap_1.c` over an `N`-byte arena.
 ///
 /// * `ALIGN` is `portBYTE_ALIGNMENT`.
@@ -42,7 +44,7 @@ use rusty_rtos_core::error::{Error, Result};
 pub struct Heap1<const N: usize, const ALIGN: usize> {
     /// The arena. Unlike `heap_4` there are no headers in it — every byte is
     /// either handed out or not yet reached.
-    store: [u8; N],
+    store: Arena<N>,
     /// `xNextFreeByte`.
     next_free: usize,
     /// How many allocations succeeded. The C does not keep this for `heap_1`;
@@ -65,7 +67,7 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            store: [0; N],
+            store: Arena([0; N]),
             next_free: 0,
             allocations: 0,
         }
@@ -157,7 +159,7 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
     /// A real address for an offset, for a caller that needs one.
     pub fn address_of(&mut self, offset: u64) -> Option<core::ptr::NonNull<u8>> {
         let at = usize::try_from(offset).ok()?;
-        let byte = self.store.get_mut(at)?;
+        let byte = self.store.0.get_mut(at)?;
         core::ptr::NonNull::new(core::ptr::from_mut(byte))
     }
 
@@ -169,9 +171,18 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
     pub fn bytes_mut(&mut self, offset: u64, len: usize) -> Result<&mut [u8]> {
         let at = usize::try_from(offset).map_err(|_| Error::InvalidArgument)?;
         let end = at.checked_add(len).ok_or(Error::InvalidArgument)?;
-        self.store.get_mut(at..end).ok_or(Error::InvalidArgument)
+        self.store.0.get_mut(at..end).ok_or(Error::InvalidArgument)
     }
 }
+
+/// "Ours is aligned by construction", checked on every target the gate builds.
+///
+/// A host cannot see this one: `usize` is eight bytes there, so the struct was
+/// on eight by accident and only on four where it ships.
+const _: () = assert!(
+    align_of::<Heap1<1024, 8>>() >= 8,
+    "heap_1's arena is not on portBYTE_ALIGNMENT"
+);
 
 impl<const N: usize, const ALIGN: usize> Default for Heap1<N, ALIGN> {
     fn default() -> Self {
