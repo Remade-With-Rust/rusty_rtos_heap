@@ -995,13 +995,18 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         let mut count = 0usize;
         let mut largest = 0usize;
         let mut block = self.start_next;
-        while block != Self::NONE && block != self.end {
-            count = count.saturating_add(1);
-            let size = self.size_of(block);
+        // The walk `alloc` makes: one read a header, stopping at the marker or
+        // at a link that is not in the arena.
+        while block != self.end {
+            let Some((next, raw)) = self.header(block) else {
+                break;
+            };
+            count = count.wrapping_add(1);
+            let size = raw & !Self::ALLOCATED_BIT;
             if size > largest {
                 largest = size;
             }
-            block = self.next_of(block);
+            block = next;
         }
         (count, largest)
     }
