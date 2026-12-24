@@ -244,7 +244,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     // add was an add, a compare and a carry, and each comparison was two.
     // `usize` is what the C holds them in (`size_t`, and a pointer).
 
-    /// An offset as an index into the arena, on its word.
+    /// An offset as an index into the arena, for a write.
     ///
     /// The `debug_assert` is the invariant under test rather than in a
     /// comment, and the `.get(..)` every caller performs on the result is the
@@ -254,6 +254,11 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             offset <= N,
             "an offset past the arena reached index_of; the caller failed to bound it"
         );
+        Self::on_word(offset)
+    }
+
+    /// An offset, on its word.
+    fn on_word(offset: usize) -> usize {
         // Every header starts on `ALIGN`, so this clears bits that are already
         // clear -- and it is what lets the compiler KNOW that. Without it a
         // stored word is four byte loads, three shifts and three ors on a part
@@ -283,6 +288,31 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// The stored width follows [`Heap4::WORD`]. [`Heap4::NARROW`] is a
     /// `const`, so only one arm survives monomorphisation -- the branch is
     /// not paid for at run time.
+    ///
+    /// `None` is a header that is not inside the arena: a link that has walked
+    /// past `pxEnd`, or one that was overwritten.
+    fn header(&self, offset: usize) -> Option<(usize, usize)> {
+        let rest = self.store.0.get(Self::on_word(offset)..)?;
+        if Self::NARROW {
+            let bytes = rest.first_chunk::<{ 2 * size_of::<u32>() }>()?;
+            let next = bytes.first_chunk::<{ size_of::<u32>() }>()?;
+            let size = bytes.last_chunk::<{ size_of::<u32>() }>()?;
+            Some((
+                u32::from_ne_bytes(*next) as usize,
+                u32::from_ne_bytes(*size) as usize,
+            ))
+        } else {
+            let bytes = rest.first_chunk::<{ 2 * size_of::<u64>() }>()?;
+            let next = bytes.first_chunk::<{ size_of::<u64>() }>()?;
+            let size = bytes.last_chunk::<{ size_of::<u64>() }>()?;
+            Some((
+                Self::narrowed(u64::from_ne_bytes(*next)),
+                Self::narrowed(u64::from_ne_bytes(*size)),
+            ))
+        }
+    }
+
+    /// [`Self::header`] of an offset the caller has already bounded.
     fn header_of(&self, offset: usize) -> (usize, usize) {
         let base = Self::index_of(offset);
         let Some(rest) = self.store.0.get(base..) else {
@@ -432,6 +462,24 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             self.start_next = value;
         } else {
             self.set_next(iterator, value);
+        }
+    }
+
+    /// Point what pointed at the chosen block at `value`, answering what it
+    /// used to point at -- which is the chosen block.
+    ///
+    /// The C reads the block back the same way, out of `pxPreviousBlock`. It
+    /// costs a load beside a store to the same word, and it buys an offset the
+    /// compiler has just seen come out of an aligned header: writing the block
+    /// through the walk's own cursor instead makes the last header store of
+    /// every allocation eight byte stores.
+    fn relink(&mut self, iterator: usize, value: usize) -> usize {
+        if iterator == Self::NONE {
+            core::mem::replace(&mut self.start_next, value)
+        } else {
+            let old = self.next_of(iterator);
+            self.set_next(iterator, value);
+            old
         }
     }
 
@@ -608,75 +656,48 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
 
         // Walk the address-ordered free list for the first block that fits.
         let mut previous = Self::NONE;
-        let mut block = self.start_next;
-        let after = loop {
-            // One read serves both tests. The C reads the same two fields
-            // out of one cache line; so does this now -- and the `next` the
-            // walk stops on is the link the unlink below needs, so the loop
-            // hands it out rather than making the caller read it again.
-            let (next, raw) = self.header_of(block);
-            if (raw & !Self::ALLOCATED_BIT) >= size || next == Self::NONE {
-                break next;
+        let mut block = Self::on_word(self.start_next);
+        let (after, raw) = loop {
+            // Two tests a node, and they are the two that stop: is this
+            // header inside the arena, and is the block large enough. The
+            // list ends at `pxEnd`, whose size is 0 and whose link is `NONE`,
+            // so walking past it fails the RANGE check -- the same check, and
+            // the same `None`, that a link pointing out of the arena gets.
+            // The allocated bit is not masked off here: a free block has it
+            // clear, so one that does not is the corrupt list tested below.
+            let (next, raw) = self.header(block)?;
+            if raw >= size {
+                break (next, raw);
             }
             previous = block;
-            block = next;
+            block = Self::on_word(next);
         };
-        // Reaching `pxEnd` means nothing was large enough.
-        if block == self.end {
+        // `pxEnd` is a marker and an allocated block is somebody's. Neither
+        // can be on the list with room in it unless a header was overwritten.
+        if block == self.end || (raw & Self::ALLOCATED_BIT) != 0 {
             return None;
         }
 
-        // The C reads the returned block back out of `pxPreviousBlock`. That
-        // is the block the walk stopped on, and it is already in hand --
-        // `next_from(previous)` would be a whole header read to re-derive a
-        // register. The two agree by construction, including when the walk
-        // stopped on its first block and `previous` is still `NONE`, because
-        // `block` started at `start_next`.
-        let chosen = block;
-        let user = chosen.saturating_add(Self::STRUCT_SIZE);
+        let user = block.saturating_add(Self::STRUCT_SIZE);
 
         // Split only when the remainder is STRICTLY larger than the
         // minimum — an equal remainder is left attached, which is the line
-        // that decides how fragmented the heap gets.
-        let chosen_size = self.size_of(chosen);
-        let remainder = chosen_size.saturating_sub(size);
+        // that decides how fragmented the heap gets. The walk stopped on
+        // `raw >= size`, so this subtraction does not wrap.
+        let remainder = raw.wrapping_sub(size);
         // Unlinking and splitting both write `previous`'s link, and the
-        // split's answer wins: done in sequence the first store was dead on
-        // every allocation that split, which is most of them. One link, one
-        // answer, one store.
-        if remainder > Self::MINIMUM_BLOCK_SIZE {
-            let new_block = chosen.saturating_add(size);
-            // The remainder takes the chosen block's place in the list, so it
-            // gets both words at once. Its successor is `after`, which the
-            // walk broke with -- reading it back would be a header read to
-            // recover a register.
+        // split's answer wins: one link, one answer, one store.
+        let (taken, rest) = if remainder > Self::MINIMUM_BLOCK_SIZE {
+            let new_block = block.saturating_add(size);
+            // The remainder takes the chosen block's place in the list, and
+            // its successor is `after`, which the walk broke with.
             self.set_header(new_block, after, remainder);
-            self.set_raw_size(chosen, size);
-            self.set_next_from(previous, new_block);
+            (size, new_block)
         } else {
-            // Nothing split off, so `previous` points past the chosen block.
-            self.set_next_from(previous, after);
-        }
+            (raw, after)
+        };
+        let chosen = self.relink(previous, rest);
 
-        // REFUTED, and kept as written for that reason. Folding these four
-        // reads of `chosen` into the one `header_of` above — carrying the
-        // size in a local and writing `taken | ALLOCATED_BIT` once instead
-        // of read-modify-write — MEASURED WORSE: 2,730,871 -> 2,776,099 Ir,
-        // +1.7%, on the same 20,000 operations with an identical checksum.
-        // The same move won 32.7% in the free-list walk and 13.2% in the
-        // insert, and loses here, which is the law this project keeps
-        // relearning: removing a redundant read wins only when the read
-        // costs more than the check that avoids it. In a walk the read is
-        // per node and the branch is not; here the reads are once per call
-        // and folding them introduced a merge the unconditional stores did
-        // not need.
-        //
-        // RE-TESTED after the walk, the cursors and `set_header` had all
-        // moved the shape underneath it, and after `set_header` made the
-        // fold a one-liner rather than a restructure: still worse,
-        // 2,709,563 -> 2,745,401, +35,838. The verdict is the same and now
-        // it has been taken twice, on two different shapes.
-        let taken = self.size_of(chosen);
         // Wrapping: the chosen block came out of the free list, so its
         // size is part of this total -- and `alloc` refused anything larger
         // than the total before it started walking.
@@ -693,10 +714,9 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         // The allocated bit still distinguishes a live block from a free one,
         // so the free path checks that first and never mistakes a free
         // block's next pointer for a generation.
-        self.set_raw_size(chosen, self.raw_size_of(chosen) | Self::ALLOCATED_BIT);
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1);
-        self.set_next(chosen, generation as usize);
+        self.set_header(chosen, generation as usize, taken | Self::ALLOCATED_BIT);
         // Wrapping, as `xNumberOfSuccessfulAllocations++` does: a `usize`
         // counting allocations cannot reach its top, and saturating spent a
         // conditional move on every one that happens to guard the one that
