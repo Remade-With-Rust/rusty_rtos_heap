@@ -106,7 +106,8 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
             return None;
         }
         self.next_free = offset.wrapping_add(wanted);
-        self.allocations = self.allocations.saturating_add(1);
+        // Each one takes at least a byte, so the count stays under `N`.
+        self.allocations = self.allocations.wrapping_add(1);
         Some(offset as u64)
     }
 
