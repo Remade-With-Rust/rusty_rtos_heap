@@ -128,10 +128,15 @@ impl Region {
 /// The two C files share `pvPortMalloc`, `vPortFree` and
 /// `prvInsertBlockIntoFreeList` almost line for line and differ only in
 /// initialisation, so there is one free list here and two ways to lay it out.
+///
+/// `repr(C)`, so the bookkeeping comes first and the arena after it. Left to
+/// itself the compiler puts the arena first, and every field is then past the
+/// reach of a load's 12-bit offset: two instructions to form an address in
+/// every call, on RISC-V and Thumb both. In this order the fields are at 0 to
+/// 28 and the arena is a small constant that folds into each header access.
 #[derive(Debug)]
+#[repr(C)]
 pub struct Heap4<const N: usize, const ALIGN: usize, const LINK: usize> {
-    /// The arena. Block headers live inside it, where the C puts them.
-    store: Arena<N>,
     /// `xStart.pxNextFreeBlock`. `xStart` itself is a static outside the
     /// arena in the C, so it is a field here and never an offset — which
     /// also makes its coalescing test false by construction, exactly as an
@@ -157,6 +162,9 @@ pub struct Heap4<const N: usize, const ALIGN: usize, const LINK: usize> {
     /// collide; at the 20,000 operations the differential runs that is not a
     /// near thing, and a heap that reaches it has other problems.
     next_generation: u32,
+    /// The arena. Block headers live inside it, where the C puts them. LAST:
+    /// see the `repr` above.
+    store: Arena<N>,
 }
 
 impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK> {
