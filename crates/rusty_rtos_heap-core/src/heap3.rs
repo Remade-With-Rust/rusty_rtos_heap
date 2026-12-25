@@ -166,7 +166,9 @@ impl Heap3 {
         self.first_free = slot.wrapping_add(1);
 
         self.allocations = self.allocations.saturating_add(1);
-        self.live_bytes = self.live_bytes.saturating_add(wanted);
+        // The bytes that are live are all in memory at once, so their sum is
+        // under a `usize`. `allocations` and `frees` only grow, and are not.
+        self.live_bytes = self.live_bytes.wrapping_add(wanted);
         Some(Handle {
             slot: u32::try_from(slot).ok()?,
             generation,
@@ -190,7 +192,7 @@ impl Heap3 {
         let entry = self.slots.get_mut(slot).ok_or(Error::Gone)?;
         let bytes = entry.take().ok_or(Error::Gone)?;
         self.first_free = self.first_free.min(slot);
-        self.live_bytes = self.live_bytes.saturating_sub(bytes.len());
+        self.live_bytes = self.live_bytes.wrapping_sub(bytes.len());
         drop(bytes);
         self.frees = self.frees.saturating_add(1);
         Ok(())
