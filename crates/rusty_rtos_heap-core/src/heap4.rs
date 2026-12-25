@@ -216,6 +216,13 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// **strictly greater** than this to be worth splitting off.
     pub const MINIMUM_BLOCK_SIZE: usize = Self::STRUCT_SIZE.saturating_mul(2);
 
+    /// The largest request whose block size stays clear of the allocated bit:
+    /// the header and the rounding, taken off the bit itself.
+    const MAXIMUM_REQUEST: usize = Self::ALLOCATED_BIT
+        .saturating_sub(1)
+        .saturating_sub(Self::STRUCT_SIZE)
+        .saturating_sub(ALIGN.saturating_sub(1));
+
     /// An uninitialised arena. `prvHeapInit` runs on the first allocation,
     /// as it does in the C.
     #[must_use]
@@ -611,17 +618,17 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     ///
     /// `None` is the C's `NULL`.
     pub fn alloc(&mut self, wanted: usize) -> Option<Block> {
-        if wanted == 0 {
+        // Three of the C's refusals in one comparison: a request for nothing,
+        // one whose size overflows on the way to a block size, and one that
+        // reaches the allocated bit (`heapBLOCK_SIZE_IS_VALID`).
+        if wanted.wrapping_sub(1) >= Self::MAXIMUM_REQUEST {
             return None;
         }
         // `xWantedSize += xHeapStructSize`, then round up to the alignment.
-        let with_header = wanted.checked_add(Self::STRUCT_SIZE)?;
-        let size = align_up(with_header, ALIGN);
-        // `heapBLOCK_SIZE_IS_VALID`: the top bit is the allocated flag, so
-        // a request that reaches it is refused rather than mis-tagged.
-        if (size & Self::ALLOCATED_BIT) != 0 {
-            return None;
-        }
+        // Neither step can wrap: `MAXIMUM_REQUEST` is what is left of the top
+        // bit once both have been taken off it.
+        let mask = ALIGN.saturating_sub(1);
+        let size = wanted.wrapping_add(Self::STRUCT_SIZE).wrapping_add(mask) & !mask;
 
         self.init();
 
@@ -1113,6 +1120,35 @@ mod protector_tests {
             1,
             "the arena coalesced back to a single block"
         );
+    }
+
+    /// The largest request, and the first one past it.
+    ///
+    /// One comparison stands for the C's zero, overflow and allocated-bit
+    /// tests, so the edge it puts them on is worth pinning: the biggest block
+    /// size that leaves the bit clear, and not one alignment step more.
+    #[test]
+    fn the_largest_request_leaves_the_allocated_bit_clear() {
+        let round = |wanted: usize| (wanted + Heap::STRUCT_SIZE).next_multiple_of(ALIGN);
+        assert_eq!(
+            round(Heap::MAXIMUM_REQUEST),
+            Heap::ALLOCATED_BIT - ALIGN,
+            "the largest request is the largest that fits under the bit"
+        );
+        assert_eq!(round(Heap::MAXIMUM_REQUEST + 1), Heap::ALLOCATED_BIT);
+
+        let mut heap = Heap::new();
+        for refused in [
+            0,
+            Heap::MAXIMUM_REQUEST,
+            Heap::MAXIMUM_REQUEST + 1,
+            Heap::ALLOCATED_BIT,
+            usize::MAX - ALIGN,
+            usize::MAX,
+        ] {
+            assert_eq!(heap.alloc(refused), None, "{refused}");
+        }
+        assert!(heap.alloc(1).is_some(), "and the smallest is not");
     }
 
     /// An interior offset is refused -- and this is the case `heap_4.c` does
