@@ -99,16 +99,13 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
 
         // `( xWantedSize > 0 ) && !overflow && ( next + wanted < ADJUSTED )`.
         // STRICTLY less than, which is the C's and costs the last byte.
-        if wanted == 0 {
-            return None;
-        }
-        let end = self.next_free.checked_add(wanted)?;
-        if end >= Self::ADJUSTED_SIZE {
-            return None;
-        }
-
+        // `next_free` never passes the adjusted size, so asking it of the room
+        // left is the same question with no sum in it to overflow.
         let offset = self.next_free;
-        self.next_free = end;
+        if wanted == 0 || wanted >= Self::ADJUSTED_SIZE.wrapping_sub(offset) {
+            return None;
+        }
+        self.next_free = offset.wrapping_add(wanted);
         self.allocations = self.allocations.saturating_add(1);
         Some(offset as u64)
     }
