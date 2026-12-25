@@ -175,8 +175,12 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
     /// [`Error::InvalidArgument`] when the range is not inside the arena.
     pub fn bytes_mut(&mut self, offset: u64, len: usize) -> Result<&mut [u8]> {
         let at = usize::try_from(offset).map_err(|_| Error::InvalidArgument)?;
-        let end = at.checked_add(len).ok_or(Error::InvalidArgument)?;
-        self.store.0.get_mut(at..end).ok_or(Error::InvalidArgument)
+        // Two steps, so there is no end to compute and none to overflow.
+        self.store
+            .0
+            .get_mut(at..)
+            .and_then(|rest| rest.get_mut(..len))
+            .ok_or(Error::InvalidArgument)
     }
 }
 
