@@ -555,21 +555,24 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         let mut total = 0usize;
 
         for region in regions {
-            // `xAddress` aligned UP, with the loss taken out of the size --
-            // the C adjusts `xTotalRegionSize` by exactly what alignment cost.
-            let start = region.start.saturating_add(mask) & !mask;
-            let lost = start.saturating_sub(region.start);
-            let size = region.size.saturating_sub(lost);
+            // A region must fit. Checked first, on the caller's own numbers,
+            // because everything after it is then arithmetic inside the arena.
+            let top = match region.start.checked_add(region.size) {
+                Some(top) if top <= N => top,
+                _ => return Err(Error::InvalidArgument),
+            };
 
-            // The end marker sits at the top, aligned DOWN.
-            let raw_end = start.saturating_add(size).saturating_sub(Self::STRUCT_SIZE);
-            let end = raw_end & !mask;
+            // `xAddress` aligned UP. The C takes what that cost out of
+            // `xTotalRegionSize`, which is to say the top does not move.
+            let start = region.start.wrapping_add(mask) & !mask;
 
-            // A region must fit, and must have room for a block AND its marker.
-            if start.saturating_add(size) > N
-                || end <= start
-                || end.saturating_add(Self::STRUCT_SIZE) > N
-            {
+            // The end marker sits at the top, aligned DOWN, so it ends at or
+            // below `top` and needs no second check against the arena.
+            let end = top.saturating_sub(Self::STRUCT_SIZE) & !mask;
+
+            // And it must have room for a block AND its marker. A region too
+            // small for the marker has `end` at 0, which no `start` is under.
+            if end <= start {
                 return Err(Error::InvalidArgument);
             }
 
@@ -1197,6 +1200,38 @@ mod protector_tests {
         }
         assert_eq!(heap.address_of(TOTAL as u64), None);
         assert_eq!(heap.address_of(u64::MAX), None);
+    }
+
+    /// Which single regions are accepted, and what they leave free, over every
+    /// start and size around a small arena and the ends of the range.
+    ///
+    /// The expectation is `vPortDefineHeapRegions` step by step, losses taken
+    /// out of the size as the C takes them, so the shorter arithmetic in
+    /// `define_regions` has something to disagree with.
+    #[test]
+    fn a_region_is_judged_as_the_c_judges_it() {
+        const SMALL: usize = 64;
+        let edge = [usize::MAX - 9, usize::MAX - 8, usize::MAX - 1, usize::MAX];
+        let mut accepted = 0;
+        for start in (0..SMALL + 12).chain(edge) {
+            for size in (0..SMALL + 12).chain(edge) {
+                let aligned = start.saturating_add(ALIGN - 1) & !(ALIGN - 1);
+                let left = size.saturating_sub(aligned - start.min(aligned));
+                let top = aligned.saturating_add(left);
+                let end = top.saturating_sub(LINK) & !(ALIGN - 1);
+                let fits = top <= SMALL && end > aligned;
+
+                let mut heap: Heap4<SMALL, ALIGN, LINK> = Heap4::new();
+                let got = heap.define_regions(&[super::Region::new(start, size)]);
+                assert_eq!(got.is_ok(), fits, "start {start} size {size}");
+                if fits {
+                    accepted += 1;
+                    assert_eq!(heap.free_bytes(), end - aligned);
+                    assert_eq!(heap.free_list_shape(), (1, end - aligned));
+                }
+            }
+        }
+        assert!(accepted > 500, "only {accepted} regions were good ones");
     }
 
     /// An offset past the arena is refused rather than silently ignored.
