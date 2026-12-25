@@ -45,6 +45,19 @@ jobs:
           targets: i686-pc-windows-msvc
       - run: cargo test --workspace --features rusty_rtos_heap-core/alloc --target i686-pc-windows-msvc
 
+  # A pointer that is good for one byte of an allocation writes all of it when
+  # compiled. Only Miri sees the difference, and only on a nightly; this is one
+  # it has been seen to work on.
+  miri:
+    name: miri (pointers)
+    runs-on: ubuntu-latest
+    env:
+      NIGHTLY: nightly-2026-11-10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src
+      - run: cargo +"$NIGHTLY" miri test -p rusty_rtos_heap-core --test pointers
+
   deny:
     name: cargo deny
     runs-on: ubuntu-latest

@@ -380,6 +380,7 @@ To be written with the first milestone.
 | Date | Decision |
 |---|---|
 | 2026-09-09 | Stamped from the Kairos template; obeys the family plan. |
+| 2026-12-25 | One `unsafe` block, in a test: `tests/pointers.rs` writes through `address_of` so that Miri can say whether the pointer is good for the whole allocation. `Heap1`'s was good for one byte, and nothing safe can show that. The crates stay `forbid(unsafe_code)`. |
 
 ---
 
