@@ -159,8 +159,13 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
     /// A real address for an offset, for a caller that needs one.
     pub fn address_of(&mut self, offset: u64) -> Option<core::ptr::NonNull<u8>> {
         let at = usize::try_from(offset).ok()?;
-        let byte = self.store.0.get_mut(at)?;
-        core::ptr::NonNull::new(core::ptr::from_mut(byte))
+        if at >= N {
+            return None;
+        }
+        // Through the slice that starts there. A pointer taken from one byte
+        // is good for that byte alone, and an allocation is more than one.
+        let rest = self.store.0.get_mut(at..)?;
+        Some(core::ptr::NonNull::from(rest).cast())
     }
 
     /// The bytes of an allocation, for a caller that wants to use it.
