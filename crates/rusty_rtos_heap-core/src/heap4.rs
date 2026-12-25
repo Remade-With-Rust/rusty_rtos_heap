@@ -133,7 +133,7 @@ impl Region {
 /// itself the compiler puts the arena first, and every field is then past the
 /// reach of a load's 12-bit offset: two instructions to form an address in
 /// every call, on RISC-V and Thumb both. In this order the fields are at 0 to
-/// 28 and the arena is a small constant that folds into each header access.
+/// 32 and the arena is a small constant that folds into each header access.
 #[derive(Debug)]
 #[repr(C)]
 pub struct Heap4<const N: usize, const ALIGN: usize, const LINK: usize> {
@@ -152,8 +152,16 @@ pub struct Heap4<const N: usize, const ALIGN: usize, const LINK: usize> {
     allocations: usize,
     /// `xNumberOfSuccessfulFrees`.
     frees: usize,
+    /// The highest link `alloc` takes from a block without a second look:
+    /// `end` in a single arena, and 0 where there are several regions, whose
+    /// blocks all get one. It is what lets a heap with no gaps in it pay
+    /// nothing for them.
+    plain_end: usize,
     /// Whether `prvHeapInit` has run. The C tests `pxEnd == NULL`.
     initialised: bool,
+    /// How many region markers the C would have taken off its list by now.
+    /// See [`Self::FOLDED`]. Only the count of free blocks reads it.
+    folded: u16,
     /// The generation the next allocation is stamped with.
     ///
     /// Monotonic and never reused, so a [`Block`] from an earlier allocation
@@ -210,6 +218,26 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// The low offset bits no header has set: headers start on `ALIGN`, and a
     /// word load only cares about the bits below the word.
     const MISALIGNED: usize = ALIGN.saturating_sub(1) & Self::WORD.saturating_sub(1);
+    /// The low bit of a link TO an earlier region's end marker, and of no
+    /// other link: what it points at has a gap behind it.
+    ///
+    /// It is in the link and not in the marker because then it looks after
+    /// itself. Whatever moves the link along the list moves the bit with it;
+    /// a header's address has its low bits cleared before it is used, so the
+    /// walks follow it as they follow any other; and an odd address is never
+    /// where a block ends, so nothing coalesces with a marker, in either
+    /// direction, without a test for one.
+    ///
+    /// 0 on an alignment under 4, which has not got the bits. No 32-bit or
+    /// 64-bit port has one; such a heap absorbs its markers as the C does.
+    const MARKER: usize = if Self::MISALIGNED >= 3 { 1 } else { 0 };
+    /// The bit beside it, once a block has been freed against the marker. The
+    /// C folds the marker into that block and never sees it again, so this is
+    /// what keeps the count of free blocks the C's.
+    const FOLDED: usize = Self::MARKER << 1;
+    /// What of a size word is size: not the allocated bit, and not the bits
+    /// every size has clear, which only a corrupt one can have set.
+    const SIZE: usize = !(Self::ALLOCATED_BIT | ALIGN.saturating_sub(1));
     /// The geometry must be one this file can actually store.
     ///
     /// `STRUCT_SIZE` is what `alloc` adds to reach the payload and
@@ -242,6 +270,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             store: Arena([0; N]),
             start_next: Self::NONE,
             end: Self::NONE,
+            plain_end: 0,
+            folded: 0,
             next_generation: 1,
             free_bytes: 0,
             minimum_ever_free: 0,
@@ -489,6 +519,17 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         }
     }
 
+    /// The second look: with several regions, whether the block `alloc` has
+    /// stopped on may be used, by its link `after` and by the link to it, which
+    /// is at `behind` as for [`Self::relink`].
+    fn may_pass(&self, behind: usize, after: usize) -> bool {
+        let to = match behind.checked_sub(Self::WORD) {
+            None => self.start_next,
+            Some(iterator) => self.next_of(iterator),
+        };
+        after <= self.end && to & Self::MARKER == 0
+    }
+
     // ---- prvHeapInit ---------------------------------------------------
 
     /// `prvHeapInit`. Idempotent, and called lazily exactly where the C
@@ -514,6 +555,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         let end = raw_end & !mask;
 
         self.end = end;
+        self.plain_end = end;
         self.set_raw_size(end, 0);
         self.set_next(end, Self::NONE);
 
@@ -534,7 +576,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// Each region becomes a free block covering it, plus an end marker at its
     /// top; the previous region's marker is then pointed at the next region's
     /// block, so one address-ordered free list threads all of them. That is
-    /// exactly what the C does with pointers, over offsets instead.
+    /// exactly what the C does with pointers, over offsets instead, but for one
+    /// thing: a link to an earlier region's marker says that is what it is.
     ///
     /// # The gaps have to be real
     ///
@@ -575,7 +618,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         }
 
         let mask = ALIGN.saturating_sub(1);
-        let mut previous_end: Option<usize> = None;
+        // The last region's block and marker.
+        let mut previous: Option<(usize, usize)> = None;
         let mut total = 0usize;
 
         for region in regions {
@@ -612,7 +656,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             // sorts -- and past the previous marker, not merely past where it
             // starts: laying a block out on it would overwrite it. Wrapping:
             // a marker ends inside the arena.
-            if let Some(previous) = previous_end {
+            if let Some((_, previous)) = previous {
                 if start < previous.wrapping_add(Self::STRUCT_SIZE) {
                     return Err(Error::InvalidArgument);
                 }
@@ -624,18 +668,21 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             self.set_raw_size(start, block_size);
             self.set_next(start, end);
 
-            match previous_end {
+            match previous {
                 // `xStart.pxNextFreeBlock = xAlignedHeap` for the first region.
                 None => self.start_next = start,
                 // Otherwise the PREVIOUS region's marker points at this block,
                 // which is what threads the regions into one list.
-                Some(previous) => self.set_next(previous, start),
+                Some((block, marker)) => {
+                    self.set_next(marker, start);
+                    self.set_next(block, marker | Self::MARKER);
+                }
             }
 
             // Wrapping: each block starts past the end of the one before, so
             // together they are no more than the arena.
             total = total.wrapping_add(block_size);
-            previous_end = Some(end);
+            previous = Some((start, end));
             self.end = end;
         }
 
@@ -645,6 +692,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         }
 
         self.initialised = true;
+        self.plain_end = if regions.len() == 1 { self.end } else { 0 };
         self.free_bytes = total;
         self.minimum_ever_free = total;
         Ok(())
@@ -710,9 +758,20 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         // inside the block. That is three comparisons, and between them they
         // refuse `pxEnd` itself, which is a marker; an allocated block, whose
         // bit makes its size more than any room; a size that runs past the
-        // arena, or with regions across the gap after its own; and a link that
-        // unlinking this block would otherwise hand on to the one behind it.
-        if after > self.end || raw > after.wrapping_sub(block) || after <= block {
+        // arena; and a link that unlinking this block would otherwise hand on
+        // to the one behind it.
+        //
+        // With regions, what follows the last free block of one is its marker,
+        // so a wrong size does not reach the gap. The marker is on the list as
+        // well, and has the gap behind it, and its size is a word like any
+        // other: `may_pass` refuses it by the link that led to it.
+        //
+        // All of this holds a size to a link. Where both words of a header are
+        // wrong there is nothing here to hold either to.
+        if raw > after.wrapping_sub(block)
+            || after <= block
+            || (after > self.plain_end && !self.may_pass(behind, after))
+        {
             return None;
         }
 
@@ -890,7 +949,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// changed.
     fn free_at(&mut self, block: usize, raw: usize) -> Result<()> {
         // `heapFREE_BLOCK`.
-        let size = raw & !Self::ALLOCATED_BIT;
+        let size = raw & Self::SIZE;
         // Wrapping: this counts bytes of an arena of `N`, so it cannot
         // pass the top of a `usize`.
         self.free_bytes = self.free_bytes.wrapping_add(size);
@@ -923,9 +982,13 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             // Onto its block boundary again, where it already is. The walk's
             // own copy of this address leaves the loop without its alignment,
             // and the header behind it would be read a byte at a time.
+            let link = previous;
             let previous = Self::on_block(previous);
-            let before = self.header_of(previous).1 & !Self::ALLOCATED_BIT;
-            if previous.saturating_add(before) == block {
+            let before = self.header_of(previous).1 & Self::SIZE;
+            // The link and not the address it is of: to a marker it is odd, and
+            // there is a gap between, whatever the marker's size says.
+            // Wrapping: a link under `block` and a size under the allocated bit.
+            if link.wrapping_add(before) == block {
                 // The block BEFORE ends exactly here: it grows, and the header
                 // this block had is dead. It is still read by the next free
                 // that names it, so its allocated bit has to go.
@@ -943,14 +1006,36 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         // As a difference, which is exact: the walk stopped on `next >= block`
         // and `insert` is at or below `block`, so it cannot wrap whatever the
         // headers say, where the sum of two sizes read out of them could.
-        if next.wrapping_sub(insert) == insert_size && next != self.end {
-            if let Some((after, following)) = self.header(next) {
-                next = after;
-                insert_size = insert_size.saturating_add(following & !Self::ALLOCATED_BIT);
+        //
+        // An earlier region's marker is not absorbed either, and there the C
+        // differs: its marker has no size, so folding it in only makes the
+        // block's link the next region's first block. Which block an `alloc`
+        // takes is the same both ways, but nothing on the C's list then says
+        // where the region ends. The link to a marker is odd, so the difference
+        // is one too many, and all there is to do is count it.
+        let room = next.wrapping_sub(insert);
+        if room == insert_size {
+            if next != self.end {
+                if let Some((after, following)) = self.header(next) {
+                    next = after;
+                    insert_size = insert_size.saturating_add(following & Self::SIZE);
+                }
             }
+        } else if Self::MARKER != 0 && room == insert_size | Self::MARKER {
+            self.fold(insert, next, insert_size);
+            return Ok(());
         }
         self.set_header(insert, next, insert_size);
         Ok(())
+    }
+
+    /// The end of a free against a region's marker, for the first time: the
+    /// header the free was about to write, with the marker counted out.
+    #[cold]
+    #[inline(never)]
+    fn fold(&mut self, block: usize, marker: usize, size: usize) {
+        self.folded = self.folded.saturating_add(1);
+        self.set_header(block, marker | Self::FOLDED, size);
     }
 
     // ---- the binding: offsets out, pointers in -------------------------
@@ -1049,6 +1134,11 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
                 break;
             }
             block = next;
+        }
+        // A marker is on the C's list until a block is freed against it, and
+        // is counted there until then. It stays on this one.
+        if self.folded != 0 {
+            count = count.saturating_sub(usize::from(self.folded));
         }
         (count, largest)
     }
@@ -1587,6 +1677,167 @@ mod protector_tests {
         let (mut heap, [first, second, _], _) = holed();
         heap.set_raw_size(first, second - first + ALIGN);
         assert_eq!(heap.alloc(80), None);
+    }
+
+    /// The bound is still there once a region has been used.
+    ///
+    /// The C folds a region's marker into the block that ends at it, and then
+    /// what follows that block on the list is the NEXT region: the gap is
+    /// inside the bound. One alloc and one free was enough. So the marker stays
+    /// on the list here, where it is what every block below it is held to.
+    #[test]
+    fn a_used_region_still_ends_where_it_did() {
+        const FIRST: usize = 1024;
+        const SECOND: usize = 4096;
+        let marker = FIRST - Heap::STRUCT_SIZE;
+        for claims in (marker + ALIGN..=TOTAL).step_by(ALIGN) {
+            let mut heap = Heap::new();
+            let regions = [
+                super::Region::new(0, FIRST),
+                super::Region::new(SECOND, FIRST),
+            ];
+            assert_eq!(heap.define_regions(&regions), Ok(()));
+            let all = heap.alloc(marker - Heap::STRUCT_SIZE).expect("all of it");
+            assert_eq!(all.offset, 8);
+            assert_eq!(heap.free(all), Ok(()));
+
+            heap.set_raw_size(0, claims);
+            assert_eq!(heap.alloc(FIRST), None, "claims {claims} of {marker}");
+        }
+    }
+
+    /// The count of free blocks is the C's, markers and all.
+    ///
+    /// `vPortGetHeapStats` counts what is on its list, and a marker is on it
+    /// until a block is freed against it. Here it stays on for good.
+    #[test]
+    fn a_marker_is_counted_until_a_block_is_freed_against_it() {
+        let mut heap = Heap::new();
+        let regions = [
+            super::Region::new(0, 1024),
+            super::Region::new(2048, 1024),
+            super::Region::new(4096, 1024),
+        ];
+        assert_eq!(heap.define_regions(&regions), Ok(()));
+        assert_eq!(heap.free_list_shape(), (5, 1016), "three and two markers");
+        let first = heap.alloc(1008).expect("the first region");
+        assert_eq!(heap.free_list_shape(), (4, 1016));
+        let second = heap.alloc(1008).expect("the second");
+        assert_eq!(heap.free_list_shape(), (3, 1016));
+        assert_eq!(heap.free(first), Ok(()));
+        assert_eq!(heap.free_list_shape(), (3, 1016), "one marker folded in");
+        assert_eq!(heap.free(second), Ok(()));
+        assert_eq!(heap.free_list_shape(), (3, 1016), "and the other");
+        for left in (0..3).rev() {
+            assert!(heap.alloc(1008).is_some());
+            assert_eq!(heap.free_list_shape().0, left, "neither comes back");
+        }
+    }
+
+    /// A block is not joined to the marker below it, whatever that claims.
+    ///
+    /// The marker's size is what would say it reaches the next region, so the
+    /// one that spans the gap exactly is the one to refuse; and one less, since
+    /// the link to a marker is one more than where it is.
+    #[test]
+    fn a_marker_that_claims_the_gap_takes_nothing_with_it() {
+        let marker = 1024 - Heap::STRUCT_SIZE;
+        for claims in [4096 - marker, 4096 - marker - 1] {
+            let mut heap = Heap::new();
+            let regions = [super::Region::new(0, 1024), super::Region::new(4096, 1024)];
+            assert_eq!(heap.define_regions(&regions), Ok(()));
+            let first = heap.alloc(1008).expect("the first region");
+            let second = heap.alloc(1008).expect("the second");
+            heap.set_raw_size(marker, claims);
+            assert_eq!(heap.free(second), Ok(()));
+            // Refused while the marker lies, and all there when it does not.
+            assert_eq!(heap.alloc(1008), None);
+            heap.set_raw_size(marker, 0);
+            assert_eq!(heap.alloc(1008).map(Block::offset), Some(4104));
+            assert_eq!(heap.free(first), Ok(()));
+        }
+    }
+
+    /// No single wrong size, in any header, puts a block across a gap.
+    ///
+    /// Every header there is -- free, live, and the markers -- given every size
+    /// a small arena can hold and the ends of the range, in a heap that is
+    /// fresh, one that has been used and emptied, and one with blocks live in
+    /// it. Then everything live is freed and the heap is asked for all it will
+    /// give. What comes back may be wrong, but it is inside a region.
+    #[test]
+    fn no_size_puts_a_block_across_a_gap() {
+        const SMALL: usize = 512;
+        // Unaligned ones too: the gaps are 104..160 and 258..320.
+        const REGIONS: [super::Region; 3] = [
+            super::Region::new(0, 104),
+            super::Region::new(160, 98),
+            super::Region::new(320, 192),
+        ];
+
+        fn state<const WIDE: usize>(
+            used: usize,
+        ) -> (Heap4<SMALL, ALIGN, WIDE>, [Option<Block>; 16]) {
+            let mut heap = Heap4::new();
+            assert_eq!(heap.define_regions(&REGIONS), Ok(()));
+            let mut held = [None; 16];
+            if used > 0 {
+                for cell in &mut held {
+                    *cell = heap.alloc(24);
+                }
+                // All of them back, or every other one from either end.
+                for (i, cell) in held.iter_mut().enumerate() {
+                    if used == 1 || i % 2 == used % 2 {
+                        if let Some(block) = cell.take() {
+                            assert_eq!(heap.free(block), Ok(()));
+                        }
+                    }
+                }
+            }
+            (heap, held)
+        }
+
+        fn every<const WIDE: usize>() -> usize {
+            let ends = [1 << 30, (1 << 31) - 8, usize::MAX / 2 - 7];
+            let mut served = 0;
+            for used in 0..4 {
+                let (heap, _) = state::<WIDE>(used);
+                let ours = |at: usize| {
+                    REGIONS
+                        .iter()
+                        .any(|r| at >= r.start && at + WIDE <= r.start + r.size)
+                };
+                for at in (0..SMALL).step_by(ALIGN).filter(|at| ours(*at)) {
+                    let live = heap.header_of(at).1 & Heap4::<SMALL, ALIGN, WIDE>::ALLOCATED_BIT;
+                    for claims in (0..SMALL + ALIGN).chain(ends) {
+                        let (mut heap, mut held) = state::<WIDE>(used);
+                        heap.set_raw_size(at, claims | live);
+                        for cell in &mut held {
+                            if let Some(block) = cell.take() {
+                                let _ = heap.free(block);
+                            }
+                        }
+                        for wanted in [200, 120, 60, 24, 24, 24, 24, 8, 8, 8] {
+                            let Some(got) = heap.alloc(wanted) else {
+                                continue;
+                            };
+                            served += 1;
+                            let from = got.offset as usize;
+                            assert!(
+                                REGIONS.iter().any(|r| {
+                                    from >= r.start && from + wanted <= r.start + r.size
+                                }),
+                                "{wanted} bytes at {from}: header {at} claims {claims}, \
+                                 state {used}, LINK {WIDE}"
+                            );
+                        }
+                    }
+                }
+            }
+            served
+        }
+        assert!(every::<8>() > 100_000);
+        assert!(every::<16>() > 100_000);
     }
 
     /// An offset past the arena is refused rather than silently ignored.

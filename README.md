@@ -26,7 +26,7 @@ chosen, the free bytes remaining and the minimum ever free.
   generational handle that refuses a double free, a stale free and an
   interior offset — the last of which `heap_4.c` does not catch.
 - **The RAM cost is an identity**: `total = arena + bookkeeping`, remainder 0,
-  bookkeeping fixed at 32 bytes on a 32-bit part and 56 on a 64-bit host. The
+  bookkeeping fixed at 40 bytes on a 32-bit part and 64 on a 64-bit host. The
   compiler asserts on all four bare-metal targets that it does not grow with
   the arena.
 - **And a `Pool`, for the allocation an RTOS actually makes**: one block
@@ -83,8 +83,8 @@ forced: **2,087 refusals, 784 distinct offsets, minimum-ever-free 1,232 of
 8,192**.
 
 **The RAM table is an identity, not a total.** `total = arena + bookkeeping`,
-remainder **0** on every row, with bookkeeping a fixed **32 bytes** on a
-32-bit part and **56** on a 64-bit host, neither of which grows with the arena. Because a host test cannot measure a target, that same
+remainder **0** on every row, with bookkeeping a fixed **40 bytes** on a
+32-bit part and **64** on a 64-bit host, neither of which grows with the arena. Because a host test cannot measure a target, that same
 identity is a `const` assertion the compiler evaluates on all four bare-metal
 rungs — it cannot be true on the host and quietly false on the chip.
 
@@ -342,7 +342,7 @@ One row, and it is an arithmetic identity rather than a timing:
 | | bytes |
 |---|---:|
 | arena | as declared |
-| bookkeeping | **32** on a 32-bit part, **56** on a 64-bit host — it does not grow with the arena |
+| bookkeeping | **40** on a 32-bit part, **64** on a 64-bit host — it does not grow with the arena |
 | **total** | **arena + bookkeeping**, remainder **0** on every row |
 
 `what_one_allocation_costs_is_the_cs_arithmetic` pins the per-allocation cost

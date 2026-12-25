@@ -60,8 +60,8 @@ heap.free(p);   // coalesces with its neighbours, as `heap_4.c` does
 
 ## Performance
 
-`total = arena + bookkeeping`, remainder **0**, bookkeeping a fixed **32
-bytes** on a 32-bit part and **56** on a 64-bit host, which does not grow with
+`total = arena + bookkeeping`, remainder **0**, bookkeeping a fixed **40
+bytes** on a 32-bit part and **64** on a 64-bit host, which does not grow with
 the arena — and because a host test cannot
 measure a target, the same identity is a `const` assertion the compiler
 evaluates on all four bare-metal rungs.
