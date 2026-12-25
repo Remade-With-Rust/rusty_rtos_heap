@@ -689,7 +689,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             // so walking past it fails the RANGE check -- the same check, and
             // the same `None`, that a link pointing out of the arena gets.
             // The allocated bit is not masked off here: a free block has it
-            // clear, so one that does not is a corrupt size, tested below.
+            // clear, so one that does not is a corrupt size, refused below.
             let (next, raw) = self.header(block)?;
             if raw >= size {
                 break (next, raw);
@@ -705,11 +705,14 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             }
             block = Self::on_word(next);
         };
-        // `pxEnd` is a marker, an allocated block is somebody's, and no block
-        // runs past `pxEnd`. None of the three can be on the list with room in
-        // it unless a header was overwritten. The second comparison is two of
-        // them: a size with the allocated bit in it is more than any room.
-        if block >= self.end || raw > self.end.wrapping_sub(block) {
+        // The list is in address order and ends at `pxEnd`, so what follows a
+        // free block on it is above the block, not above `pxEnd`, and not
+        // inside the block. That is three comparisons, and between them they
+        // refuse `pxEnd` itself, which is a marker; an allocated block, whose
+        // bit makes its size more than any room; a size that runs past the
+        // arena, or with regions across the gap after its own; and a link that
+        // unlinking this block would otherwise hand on to the one behind it.
+        if after > self.end || raw > after.wrapping_sub(block) || after <= block {
             return None;
         }
 
@@ -1345,9 +1348,14 @@ mod protector_tests {
             assert_eq!(heap.free_list_shape().0, 3, "what comes before it");
 
             // Before it: the walk never gets that far, so these still work.
+            let first = heap.alloc(64).expect("the first hole");
+            assert_eq!(heap.free(first), Ok(()));
             assert_eq!(heap.free(y), Ok(()));
             assert_eq!(heap.free(x), Ok(()));
-            assert!(heap.alloc(64).is_some());
+
+            // Those two joined every hole into one block, and the bad link is
+            // now its own: what follows it is inside it, or below it.
+            assert_eq!(heap.alloc(64), None);
         }
     }
 
@@ -1549,6 +1557,36 @@ mod protector_tests {
         // And what is really there is still to be had.
         heap.set_raw_size(last, room);
         assert!(heap.alloc(room - Heap::STRUCT_SIZE).is_some());
+    }
+
+    /// A block may not be handed out past what follows it on the free list.
+    ///
+    /// With one arena that is a corrupt size swallowing the blocks up to the
+    /// next free one. With regions it is worse: what follows a region is a gap,
+    /// which is not this heap's memory at all, and the end of the LAST region
+    /// is no bound on a block in the first.
+    #[test]
+    fn a_block_that_claims_to_reach_the_next_free_one_is_refused() {
+        const FIRST: usize = 1024;
+        const SECOND: usize = 4096;
+        let regions = [
+            super::Region::new(0, FIRST),
+            super::Region::new(SECOND, FIRST),
+        ];
+        let marker = FIRST - Heap::STRUCT_SIZE;
+        for claims in (marker + ALIGN..=SECOND + marker).step_by(ALIGN) {
+            let mut heap = Heap::new();
+            assert_eq!(heap.define_regions(&regions), Ok(()));
+            heap.set_raw_size(0, claims);
+            let before = heap.free_bytes();
+            assert_eq!(heap.alloc(FIRST), None, "claims {claims} of {marker}");
+            assert_eq!(heap.free_bytes(), before);
+        }
+
+        // The same inside one arena, over the live block and the hole after it.
+        let (mut heap, [first, second, _], _) = holed();
+        heap.set_raw_size(first, second - first + ALIGN);
+        assert_eq!(heap.alloc(80), None);
     }
 
     /// An offset past the arena is refused rather than silently ignored.

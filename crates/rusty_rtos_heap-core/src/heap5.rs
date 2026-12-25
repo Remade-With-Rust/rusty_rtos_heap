@@ -46,8 +46,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap5<N, ALIGN, LINK
     /// # Errors
     ///
     /// As [`Heap4::define_regions`]: no regions, a region that does not fit,
-    /// one too small for its own end marker, or regions **out of address
-    /// order**. The C asserts that order rather than sorting —
+    /// one too small for a header and its own end marker, or regions **out of
+    /// address order**. The C asserts that order rather than sorting —
     /// `configASSERT( ( size_t ) xAddress > ( size_t ) pxEnd )` under the
     /// comment "Check blocks are passed in with increasing start addresses".
     pub fn new(regions: &[Region]) -> Result<Self> {
