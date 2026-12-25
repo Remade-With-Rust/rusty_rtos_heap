@@ -861,10 +861,15 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
 
         // Coalesce with the block AFTER, unless that block is `pxEnd`,
         // which is a marker and must not be absorbed.
-        if insert.saturating_add(insert_size) == next && next != self.end {
-            let (after, following) = self.header_of(next);
-            next = after;
-            insert_size = insert_size.saturating_add(following & !Self::ALLOCATED_BIT);
+        //
+        // As a difference, which is exact: the walk stopped on `next >= block`
+        // and `insert` is at or below `block`, so it cannot wrap whatever the
+        // headers say, where the sum of two sizes read out of them could.
+        if next.wrapping_sub(insert) == insert_size && next != self.end {
+            if let Some((after, following)) = self.header(next) {
+                next = after;
+                insert_size = insert_size.saturating_add(following & !Self::ALLOCATED_BIT);
+            }
         }
         self.set_header(insert, next, insert_size);
     }
