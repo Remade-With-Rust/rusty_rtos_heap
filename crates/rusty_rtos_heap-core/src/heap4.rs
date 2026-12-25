@@ -48,6 +48,39 @@ const fn align_up(value: usize, align: usize) -> usize {
     value.saturating_add(mask) & !mask
 }
 
+/// An eight-byte size word from the arena, in a register of `bits` bits.
+///
+/// On a 64-bit host this is the word. A 32-bit part modelling the 16-byte
+/// header has 32 bits more than its sizes need, and [`size_in_arena`] puts the
+/// size's complement in them. A word whose halves do not answer each other is
+/// then somebody's data or a corrupt size, and it is no size: not an allocated
+/// block's, which both frees would believe, and not one a free block can be
+/// taken from. The complement and not a copy, because data is so often one
+/// value over and over, all ones included.
+///
+/// The width is an argument so that the case only a 32-bit part has can be
+/// tested on the host that runs the tests.
+#[allow(clippy::cast_possible_truncation, reason = "the halves of a word")]
+const fn size_in_register(word: u64, bits: u32) -> u64 {
+    let (high, low) = ((word >> u32::BITS) as u32, word as u32);
+    if bits > u32::BITS {
+        word
+    } else if high == !low {
+        low as u64
+    } else {
+        0
+    }
+}
+
+/// The inverse: the word [`size_in_register`] reads back as `raw`.
+const fn size_in_arena(raw: u64, bits: u32) -> u64 {
+    if bits > u32::BITS {
+        raw
+    } else {
+        !raw << u32::BITS | raw
+    }
+}
+
 /// What [`Heap4::alloc`] answers with: where the block is, and **which**
 /// allocation it was.
 ///
@@ -201,8 +234,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// Which bit that IS depends on how wide the word is.
     ///
     /// A register here is a `usize`, so for the eight-byte word it is the top
-    /// bit of THAT: bit 63 on the oracle's host, as `heap_4.c` has it, and bit
-    /// 31 where a 32-bit part is asked to model the wide geometry.
+    /// bit of THAT: bit 63 on the oracle's host, and bit 31 where a 32-bit part
+    /// is asked to model the wide geometry: see [`size_in_register`].
     const ALLOCATED_BIT: usize = if Self::NARROW {
         1 << 31
     } else {
@@ -326,16 +359,6 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         usize::try_from(word).unwrap_or(usize::MAX)
     }
 
-    /// A stored eight-byte size as a register.
-    ///
-    /// As [`Self::narrowed_link`], but all ones is the wrong answer here: it
-    /// has the allocated bit, and the two frees believe that bit about
-    /// whatever is behind the offset they are given. A corrupt size is no
-    /// size: not an allocated block, and not a free one anything fits in.
-    fn narrowed_size(word: u64) -> usize {
-        usize::try_from(word).unwrap_or(0)
-    }
-
     /// Both words of one header, in ONE bounds-checked read.
     ///
     /// The free-list walk asks every block for its size and then its next
@@ -367,7 +390,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             let size = bytes.last_chunk::<{ size_of::<u64>() }>()?;
             Some((
                 Self::narrowed_link(u64::from_ne_bytes(*next)),
-                Self::narrowed_size(u64::from_ne_bytes(*size)),
+                size_in_register(u64::from_ne_bytes(*size), usize::BITS) as usize,
             ))
         }
     }
@@ -404,7 +427,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             };
             (
                 Self::narrowed_link(u64::from_ne_bytes(*next)),
-                Self::narrowed_size(u64::from_ne_bytes(*size)),
+                size_in_register(u64::from_ne_bytes(*size), usize::BITS) as usize,
             )
         }
     }
@@ -444,7 +467,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
                 *slot = (next as u64).to_ne_bytes();
             }
             if let Some(slot) = header.last_chunk_mut::<{ size_of::<u64>() }>() {
-                *slot = (size as u64).to_ne_bytes();
+                *slot = size_in_arena(size as u64, usize::BITS).to_ne_bytes();
             }
         }
     }
@@ -471,7 +494,13 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             let Some(header) = rest.first_chunk_mut::<{ 2 * size_of::<u64>() }>() else {
                 return;
             };
-            let bytes = (value as u64).to_ne_bytes();
+            let value = value as u64;
+            let bytes = if word == 0 {
+                value
+            } else {
+                size_in_arena(value, usize::BITS)
+            }
+            .to_ne_bytes();
             if word == 0 {
                 if let Some(slot) = header.first_chunk_mut::<{ size_of::<u64>() }>() {
                     *slot = bytes;
@@ -1522,7 +1551,8 @@ mod protector_tests {
     /// A size word wider than a register is not an allocated block's.
     ///
     /// Only a 32-bit part modelling the 16-byte header can meet one, so this
-    /// runs only where a `usize` is four bytes. What is behind a forged or a
+    /// runs only where a `usize` is four bytes, which CI has a job for; the
+    /// rule itself is tested on every host, below. What is behind a forged or a
     /// stale offset is somebody's data, and data with anything in the high
     /// half used to read as a block with the allocated bit set: the free went
     /// through, and two gigabytes were added to the total.
@@ -1534,7 +1564,17 @@ mod protector_tests {
             let slot = heap.store.0.get_mut(at..at + 8).expect("in the arena");
             slot.copy_from_slice(&word.to_ne_bytes());
         }
-        for word in [1 << 32, 0x1234_5678_0000_0040, 1 << 63, u64::MAX] {
+        // The last five have bit 31, which is where the allocated bit is.
+        for word in [
+            1 << 32,
+            0x1234_5678_0000_0040,
+            1 << 63,
+            u64::MAX,
+            1 << 31,
+            0x8000_0040,
+            0x8000_0000_8000_0040,
+            0x8000_0040_8000_0040,
+        ] {
             let mut heap = Wide::new();
             let live = heap.alloc(256).expect("room for 256 bytes");
             let other = heap.alloc(64).expect("room for 64 bytes");
@@ -1550,13 +1590,42 @@ mod protector_tests {
             assert_eq!((heap.free_bytes(), heap.frees()), before);
 
             // On the free list it is a block with nothing in it.
-            poke(&mut heap, at - 8, (256 + 16) | (1 << 31));
+            poke(&mut heap, at - 8, 0x7fff_feef_8000_0110);
             assert_eq!(heap.free(live), Ok(()));
             poke(&mut heap, at - 8, word);
             let got = heap.alloc(200).expect("from the tail");
             assert!(got.offset > other.offset, "{word:#x}");
             assert_eq!(heap.free(got), Ok(()));
             assert!(heap.free_list_shape().1 < 4096, "{word:#x}");
+        }
+    }
+
+    /// What a 32-bit part makes of an eight-byte size word, on any host.
+    ///
+    /// Each size that part can have comes back as it was, and a word that is
+    /// not one of those, by a single bit or by a whole half, is no size.
+    /// Nor is one value twice over, which is what a filled buffer holds.
+    #[test]
+    fn a_wide_size_word_is_what_a_narrow_register_wrote_or_nothing() {
+        use super::{size_in_arena, size_in_register};
+        const BIT: u64 = 1 << 31;
+        for size in [0, 8, 0x40, 272, 0x1234_5678, BIT - 8] {
+            for raw in [size, size | BIT] {
+                let word = size_in_arena(raw, 32);
+                assert_eq!(size_in_register(word, 32), raw, "{raw:#x}");
+                for bit in 0..64 {
+                    let wrong = word ^ 1 << bit;
+                    assert_eq!(size_in_register(wrong, 32), 0, "{wrong:#x}");
+                }
+                for data in [raw, raw << 32, raw << 32 | raw] {
+                    assert_eq!(size_in_register(data, 32), 0, "{data:#x}");
+                }
+                // Where the register is as wide as the word, it IS the word.
+                for word in [raw, word, !word] {
+                    assert_eq!(size_in_register(word, 64), word);
+                    assert_eq!(size_in_arena(word, 64), word);
+                }
+            }
         }
     }
 

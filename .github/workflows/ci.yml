@@ -32,6 +32,19 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  # Every chip this ships to has a four-byte `usize`, and some of what the heap
+  # does with a word is compiled only where it is. Windows, because its runners
+  # carry the 32-bit linker and libraries and Linux ones have to install them.
+  host32:
+    name: host, 32-bit
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+      - run: cargo test --workspace --features rusty_rtos_heap-core/alloc --target i686-pc-windows-msvc
+
   deny:
     name: cargo deny
     runs-on: ubuntu-latest
