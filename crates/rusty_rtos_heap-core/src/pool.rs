@@ -200,8 +200,9 @@ impl<const BLOCK: usize, const BLOCKS: usize> Pool<BLOCK, BLOCKS> {
         }
         if let Some(cell) = self.free.get_mut(self.top) {
             *cell = slot.index;
+            // `top` has just been shown to be under `BLOCKS`.
+            self.top = self.top.wrapping_add(1);
         }
-        self.top = self.top.saturating_add(1);
         self.frees = self.frees.wrapping_add(1);
         Ok(())
     }
