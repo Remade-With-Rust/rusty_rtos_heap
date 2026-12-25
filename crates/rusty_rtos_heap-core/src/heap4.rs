@@ -664,6 +664,11 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             if raw >= size {
                 break (next, raw);
             }
+            // The list goes up the arena. A link that does not is corrupt, and
+            // following it is a walk that never ends.
+            if next <= block {
+                return None;
+            }
             previous = block;
             block = Self::on_word(next);
         };
@@ -751,6 +756,9 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// * [`Error::Gone`] — the block is not allocated (a double free, or an
     ///   offset that was never allocated), or it has been reallocated since
     ///   this [`Block`] was handed out.
+    /// * [`Error::NotActive`] — the free list is corrupt: a link in it does not
+    ///   go up the arena. Nothing has been changed, and the block is still
+    ///   allocated.
     pub fn free(&mut self, block: Block) -> Result<()> {
         // One read serves both checks: the allocated bit is in the size
         // word and the generation in the link word, and those are the two
@@ -766,8 +774,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         if stored != block.generation as usize {
             return Err(Error::Gone);
         }
-        self.free_at(link, raw);
-        Ok(())
+        self.free_at(link, raw)
     }
 
     /// `heapVALIDATE_BLOCK_POINTER`, and then the part it does not do: the
@@ -819,6 +826,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     ///   alignment boundary.
     /// * [`Error::Gone`] — the block is not allocated, which is a double free
     ///   or an offset that was never allocated.
+    /// * [`Error::NotActive`] — the free list is corrupt, as [`Self::free`].
     pub fn free_raw(&mut self, offset: u64) -> Result<()> {
         // An address this target cannot hold is not one this heap handed out,
         // so the narrowing is one of the range checks.
@@ -827,8 +835,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         if (raw & Self::ALLOCATED_BIT) == 0 {
             return Err(Error::Gone);
         }
-        self.free_at(link, raw);
-        Ok(())
+        self.free_at(link, raw)
     }
 
     /// The part of `vPortFree` after the checks, shared by both entry points.
@@ -838,7 +845,12 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// coalesces with the block before and the block after. Both decisions are
     /// made in registers and the surviving block's header is written once, at
     /// the end, instead of once per decision.
-    fn free_at(&mut self, block: usize, raw: usize) {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotActive`] when the free list is corrupt, with nothing
+    /// changed.
+    fn free_at(&mut self, block: usize, raw: usize) -> Result<()> {
         // `heapFREE_BLOCK`.
         let size = raw & !Self::ALLOCATED_BIT;
         // Wrapping: this counts bytes of an arena of `N`, so it cannot
@@ -854,6 +866,14 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         while next < block {
             previous = next;
             next = self.header_of(next).0;
+            // As `alloc`: a link that does not go up the arena is corrupt.
+            // The counts go back: nothing has happened. Taking them after the
+            // walk instead costs four instructions on every good free.
+            if next <= previous {
+                self.free_bytes = self.free_bytes.wrapping_sub(size);
+                self.frees = self.frees.wrapping_sub(1);
+                return Err(Error::NotActive);
+            }
         }
 
         let mut insert = block;
@@ -892,6 +912,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             }
         }
         self.set_header(insert, next, insert_size);
+        Ok(())
     }
 
     // ---- the binding: offsets out, pointers in -------------------------
@@ -985,6 +1006,10 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             }
             count = count.wrapping_add(1);
             largest = largest.max(raw);
+            // As `alloc`: a link that does not go up the arena is corrupt.
+            if next <= block {
+                break;
+            }
             block = next;
         }
         (count, largest)
@@ -1242,6 +1267,53 @@ mod protector_tests {
             }
         }
         assert!(accepted > 500, "only {accepted} regions were good ones");
+    }
+
+    /// Three live blocks with a free one between each, so the free list is
+    /// `[at(0), at(1), at(2), the tail]`, and the live blocks to free.
+    fn holed() -> (Heap, [usize; 3], [Block; 3]) {
+        let mut heap = Heap::new();
+        let mut take = || heap.alloc(64).expect("room for 64 bytes");
+        let holes = [take(), take(), take(), take(), take(), take()];
+        let [a, x, b, y, c, z] = holes;
+        for hole in [a, b, c] {
+            assert_eq!(heap.free(hole), Ok(()));
+        }
+        assert_eq!(heap.free_list_shape().0, 4);
+        let at = [a, b, c].map(|hole| hole.offset as usize - Heap::STRUCT_SIZE);
+        (heap, at, [x, y, z])
+    }
+
+    /// A free-list link that does not go UP the arena is a corrupt one.
+    ///
+    /// The list is in address order, so a link back to an earlier block, or to
+    /// itself, is a list with no end in it. Every walk has to notice, because
+    /// the alternative is not a wrong answer but a core that never comes back:
+    /// this test used to hang rather than fail. What a caller who overran a
+    /// block can write there is anything at all.
+    #[test]
+    fn a_link_that_goes_backwards_is_refused_by_every_walk() {
+        for target in 0..3 {
+            let (mut heap, at, [x, y, z]) = holed();
+            let [.., last] = at;
+            heap.set_next(last, *at.get(target).expect("one of the three"));
+            let before = (heap.free_bytes(), heap.frees(), heap.allocations());
+
+            // Past the bad link: refused, and nothing has been counted.
+            assert_eq!(heap.alloc(1024), None);
+            assert_eq!(heap.free(z), Err(Error::NotActive));
+            assert_eq!(heap.free_raw(z.offset()), Err(Error::NotActive));
+            assert_eq!(
+                (heap.free_bytes(), heap.frees(), heap.allocations()),
+                before
+            );
+            assert_eq!(heap.free_list_shape().0, 3, "what comes before it");
+
+            // Before it: the walk never gets that far, so these still work.
+            assert_eq!(heap.free(y), Ok(()));
+            assert_eq!(heap.free(x), Ok(()));
+            assert!(heap.alloc(64).is_some());
+        }
     }
 
     /// An offset past the arena is refused rather than silently ignored.
