@@ -899,7 +899,11 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         if index >= N {
             return None;
         }
-        core::ptr::NonNull::new(self.store.0.as_mut_ptr().wrapping_add(index))
+        // Through the slice that starts there, so the pointer is good for the
+        // block and everything after it, and is non-null because it came from
+        // a reference rather than because it was tested.
+        let rest = self.store.0.get_mut(index..)?;
+        Some(core::ptr::NonNull::from(rest).cast())
     }
 
     /// The inverse, for `free`: the offset of a pointer this heap handed
