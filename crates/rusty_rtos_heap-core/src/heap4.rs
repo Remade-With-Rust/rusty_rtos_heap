@@ -458,18 +458,24 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// Point what pointed at the chosen block at `value`, answering what it
     /// used to point at -- which is the chosen block.
     ///
+    /// `behind` is one word past the start of the block that pointed at it, and
+    /// 0 when that was `xStart`. An offset with a word taken off it is still
+    /// known to be inside the arena, so this makes no range check, where a
+    /// `NONE` for `xStart` costs one.
+    ///
     /// The C reads the block back the same way, out of `pxPreviousBlock`. It
     /// costs a load beside a store to the same word, and it buys an offset the
     /// compiler has just seen come out of an aligned header: writing the block
     /// through the walk's own cursor instead makes the last header store of
     /// every allocation eight byte stores.
-    fn relink(&mut self, iterator: usize, value: usize) -> usize {
-        if iterator == Self::NONE {
-            core::mem::replace(&mut self.start_next, value)
-        } else {
-            let old = self.next_of(iterator);
-            self.set_next(iterator, value);
-            old
+    fn relink(&mut self, behind: usize, value: usize) -> usize {
+        match behind.checked_sub(Self::WORD) {
+            None => core::mem::replace(&mut self.start_next, value),
+            Some(iterator) => {
+                let old = self.next_of(iterator);
+                self.set_next(iterator, value);
+                old
+            }
         }
     }
 
@@ -653,7 +659,11 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         }
 
         // Walk the address-ordered free list for the first block that fits.
-        let mut previous = Self::NONE;
+        //
+        // `behind` is one WORD past the start of the block the walk last left,
+        // and 0 while there is none: `xStart`. The next link has to reach it,
+        // so it is both the bound and what `relink` needs, in one register.
+        let mut behind = 0usize;
         let mut block = Self::on_word(self.start_next);
         let (after, raw) = loop {
             // Two tests a node, and they are the two that stop: is this
@@ -668,11 +678,14 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
                 break (next, raw);
             }
             // The list goes up the arena. A link that does not is corrupt, and
-            // following it is a walk that never ends.
-            if next <= block {
+            // following it is a walk that never ends -- and so is one into
+            // this block's own first word, which clearing the low bits turns
+            // back into this block. A whole word up is past both. Wrapping:
+            // the header was inside the arena.
+            behind = block.wrapping_add(Self::WORD);
+            if next < behind {
                 return None;
             }
-            previous = block;
             block = Self::on_word(next);
         };
         // `pxEnd` is a marker, an allocated block is somebody's, and no block
@@ -690,7 +703,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         // that decides how fragmented the heap gets. The walk stopped on
         // `raw >= size`, so this subtraction does not wrap.
         let remainder = raw.wrapping_sub(size);
-        // Unlinking and splitting both write `previous`'s link, and the
+        // Unlinking and splitting both write the link behind `block`, and the
         // split's answer wins: one link, one answer, one store.
         let (taken, rest) = if remainder > Self::MINIMUM_BLOCK_SIZE {
             let new_block = block.saturating_add(size);
@@ -701,7 +714,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         } else {
             (raw, after)
         };
-        let chosen = self.relink(previous, rest);
+        let chosen = self.relink(behind, rest);
 
         // Wrapping: the chosen block came out of the free list, so its
         // size is part of this total -- and `alloc` refused anything larger
@@ -1319,6 +1332,76 @@ mod protector_tests {
             assert_eq!(heap.free(x), Ok(()));
             assert!(heap.alloc(64).is_some());
         }
+    }
+
+    /// Run `work`, or fail after ten seconds: what these tests look for is a
+    /// walk that never comes back, and a test that hangs says nothing.
+    fn returns<T: Send + 'static>(
+        what: &'static str,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        extern crate std;
+        use std::{sync::mpsc, thread, time::Duration};
+        let (done, wait) = mpsc::channel();
+        thread::spawn(move || done.send(work()));
+        wait.recv_timeout(Duration::from_secs(10)).expect(what)
+    }
+
+    /// A link into the block's own header is one that does not go up either.
+    ///
+    /// The walk clears the low bits of a link, because a header starts on a
+    /// word. So the link to refuse is not only the block itself: one, two or
+    /// three past it land on it again.
+    #[test]
+    fn a_link_into_its_own_header_is_refused() {
+        for low in 0..8 {
+            let answer = returns("alloc went round for ever", move || {
+                let (mut heap, at, _) = holed();
+                let [first, ..] = at;
+                heap.set_next(first, first + low);
+                (heap.alloc(1024), heap.free_list_shape().0)
+            });
+            assert_eq!(answer.0, None, "a link to itself plus {low}");
+            assert!(answer.1 < 4, "a link to itself plus {low}");
+        }
+    }
+
+    /// No word at all in a free block's link makes a walk endless, for either
+    /// header width: each value a small arena can hold, and the ends of the
+    /// range.
+    #[test]
+    fn no_link_makes_a_walk_endless() {
+        fn every<const WIDE: usize>() {
+            const SMALL: usize = 512;
+            let ends = [1 << 31, u32::MAX as usize - 1, usize::MAX - 4, usize::MAX];
+            for link in (0..SMALL + 12).chain(ends) {
+                for hole in 0..2 {
+                    let mut heap: Heap4<SMALL, ALIGN, WIDE> = Heap4::new();
+                    let mut take = || heap.alloc(40).expect("room for 40 bytes");
+                    let [a, x, b, y] = [take(), take(), take(), take()];
+                    assert_eq!(heap.free(a), Ok(()));
+                    assert_eq!(heap.free(b), Ok(()));
+                    let holes = [a, b].map(|b| b.offset as usize - 2 * (WIDE / 2));
+                    heap.set_next(*holes.get(hole).expect("one of two"), link);
+
+                    // What they answer is for the tests above. That they
+                    // answer, and that no block passes the end, is for here.
+                    let _ = heap.free_list_shape();
+                    for wanted in [48, 100, 200] {
+                        if let Some(got) = heap.alloc(wanted) {
+                            assert!(got.offset as usize + wanted <= SMALL);
+                        }
+                    }
+                    let _ = heap.free(y);
+                    let _ = heap.free_raw(x.offset());
+                    let _ = heap.alloc(48);
+                }
+            }
+        }
+        returns("a walk went round for ever", || {
+            every::<8>();
+            every::<16>();
+        });
     }
 
     /// A region may not start on the marker of the one before it.
