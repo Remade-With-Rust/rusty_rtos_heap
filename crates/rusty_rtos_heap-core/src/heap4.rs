@@ -598,7 +598,9 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
                 Some(previous) => self.set_next(previous, start),
             }
 
-            total = total.saturating_add(block_size);
+            // Wrapping: each block starts past the end of the one before, so
+            // together they are no more than the arena.
+            total = total.wrapping_add(block_size);
             previous_end = Some(end);
             self.end = end;
         }
