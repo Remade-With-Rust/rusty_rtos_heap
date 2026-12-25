@@ -266,6 +266,11 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         offset & !Self::MISALIGNED
     }
 
+    /// An offset, on its block's boundary.
+    fn on_block(offset: usize) -> usize {
+        offset & !ALIGN.saturating_sub(1)
+    }
+
     /// A stored eight-byte word as a register.
     ///
     /// Exact where `usize` is eight bytes. Where it is four, nothing this file
@@ -760,7 +765,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     /// uncleared one back, and read the header a byte at a time.
     fn block_behind(&self, user: usize) -> Result<(usize, usize, usize)> {
         let link = user.wrapping_sub(Self::STRUCT_SIZE);
-        let block = link & !ALIGN.saturating_sub(1);
+        let block = Self::on_block(link);
         let (stored, raw) = self.header(block).ok_or(Error::InvalidArgument)?;
         // `ALIGN` is a const generic, so nothing stops a caller instantiating
         // it at 0. There is then no alignment to be on, and every free is
@@ -837,6 +842,10 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             // `xStart` is not in the arena, so there is nothing to merge with.
             self.start_next = block;
         } else {
+            // Onto its block boundary again, where it already is. The walk's
+            // own copy of this address leaves the loop without its alignment,
+            // and the header behind it would be read a byte at a time.
+            let previous = Self::on_block(previous);
             let before = self.header_of(previous).1 & !Self::ALLOCATED_BIT;
             if previous.saturating_add(before) == block {
                 // The block BEFORE ends exactly here: it grows, and the header
