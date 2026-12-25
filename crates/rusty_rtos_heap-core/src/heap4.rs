@@ -286,14 +286,24 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         offset & !ALIGN.saturating_sub(1)
     }
 
-    /// A stored eight-byte word as a register.
+    /// A stored eight-byte link as a register.
     ///
     /// Exact where `usize` is eight bytes. Where it is four, nothing this file
     /// stores has a high half, so a word that does is corrupt: it becomes the
     /// all-ones word, which is past any arena, rather than being cut down to
     /// something that might land in one.
-    fn narrowed(word: u64) -> usize {
+    fn narrowed_link(word: u64) -> usize {
         usize::try_from(word).unwrap_or(usize::MAX)
+    }
+
+    /// A stored eight-byte size as a register.
+    ///
+    /// As [`Self::narrowed_link`], but all ones is the wrong answer here: it
+    /// has the allocated bit, and the two frees believe that bit about
+    /// whatever is behind the offset they are given. A corrupt size is no
+    /// size: not an allocated block, and not a free one anything fits in.
+    fn narrowed_size(word: u64) -> usize {
+        usize::try_from(word).unwrap_or(0)
     }
 
     /// Both words of one header, in ONE bounds-checked read.
@@ -326,8 +336,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             let next = bytes.first_chunk::<{ size_of::<u64>() }>()?;
             let size = bytes.last_chunk::<{ size_of::<u64>() }>()?;
             Some((
-                Self::narrowed(u64::from_ne_bytes(*next)),
-                Self::narrowed(u64::from_ne_bytes(*size)),
+                Self::narrowed_link(u64::from_ne_bytes(*next)),
+                Self::narrowed_size(u64::from_ne_bytes(*size)),
             ))
         }
     }
@@ -363,8 +373,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
                 return (0, 0);
             };
             (
-                Self::narrowed(u64::from_ne_bytes(*next)),
-                Self::narrowed(u64::from_ne_bytes(*size)),
+                Self::narrowed_link(u64::from_ne_bytes(*next)),
+                Self::narrowed_size(u64::from_ne_bytes(*size)),
             )
         }
     }
@@ -1402,6 +1412,47 @@ mod protector_tests {
             every::<8>();
             every::<16>();
         });
+    }
+
+    /// A size word wider than a register is not an allocated block's.
+    ///
+    /// Only a 32-bit part modelling the 16-byte header can meet one, so this
+    /// runs only where a `usize` is four bytes. What is behind a forged or a
+    /// stale offset is somebody's data, and data with anything in the high
+    /// half used to read as a block with the allocated bit set: the free went
+    /// through, and two gigabytes were added to the total.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn a_size_wider_than_a_register_is_not_an_allocated_block() {
+        type Wide = Heap4<4096, ALIGN, 16>;
+        fn poke(heap: &mut Wide, at: usize, word: u64) {
+            let slot = heap.store.0.get_mut(at..at + 8).expect("in the arena");
+            slot.copy_from_slice(&word.to_ne_bytes());
+        }
+        for word in [1 << 32, 0x1234_5678_0000_0040, 1 << 63, u64::MAX] {
+            let mut heap = Wide::new();
+            let live = heap.alloc(256).expect("room for 256 bytes");
+            let other = heap.alloc(64).expect("room for 64 bytes");
+            let at = live.offset as usize;
+            let before = (heap.free_bytes(), heap.frees());
+
+            // An offset into the block's own bytes, with that word before it.
+            poke(&mut heap, at + 56, word);
+            assert_eq!(heap.free_raw(at as u64 + 64), Err(Error::Gone), "{word:#x}");
+            // A handle whose generation still matches, and its size does not.
+            poke(&mut heap, at - 8, word);
+            assert_eq!(heap.free(live), Err(Error::Gone), "{word:#x}");
+            assert_eq!((heap.free_bytes(), heap.frees()), before);
+
+            // On the free list it is a block with nothing in it.
+            poke(&mut heap, at - 8, (256 + 16) | (1 << 31));
+            assert_eq!(heap.free(live), Ok(()));
+            poke(&mut heap, at - 8, word);
+            let got = heap.alloc(200).expect("from the tail");
+            assert!(got.offset > other.offset, "{word:#x}");
+            assert_eq!(heap.free(got), Ok(()));
+            assert!(heap.free_list_shape().1 < 4096, "{word:#x}");
+        }
     }
 
     /// A region may not start on the marker of the one before it.
