@@ -431,23 +431,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         self.write_word(offset, 0, value);
     }
 
-    /// `pxBlock->xBlockSize`, allocated bit included.
-    fn raw_size_of(&self, offset: usize) -> usize {
-        self.read_word(offset, 1)
-    }
-
     fn set_raw_size(&mut self, offset: usize, value: usize) {
         self.write_word(offset, 1, value);
-    }
-
-    /// The block's size with the allocated bit masked off.
-    fn size_of(&self, offset: usize) -> usize {
-        self.raw_size_of(offset) & !Self::ALLOCATED_BIT
-    }
-
-    /// `heapBLOCK_IS_ALLOCATED`.
-    fn is_allocated(&self, offset: usize) -> bool {
-        (self.raw_size_of(offset) & Self::ALLOCATED_BIT) != 0
     }
 
     /// Set the link of `iterator`, with `Self::NONE` standing for the `xStart`
@@ -757,26 +742,10 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     ///   offset that was never allocated), or it has been reallocated since
     ///   this [`Block`] was handed out.
     pub fn free(&mut self, block: Block) -> Result<()> {
-        let user = block.offset as usize;
-        let Some(link) = user.checked_sub(Self::STRUCT_SIZE) else {
-            return Err(Error::InvalidArgument);
-        };
-        // `heapVALIDATE_BLOCK_POINTER`, and then the part it does not do.
-        // A block start is always aligned, so an offset that is not cannot
-        // name one -- which is the cheapest way to refuse an interior offset
-        // before it is used to read a header out of somebody's data.
-        // `checked_rem` rather than `%`: `ALIGN` is a const generic, so nothing
-        // stops a caller instantiating it at 0, and a remainder by zero
-        // panics. `None` then means "no alignment to be on", which is not an
-        // offset this allocator could have produced either -- so both arms of
-        // the comparison refuse, which is the answer wanted.
-        if link.saturating_add(Self::STRUCT_SIZE) > N || link.checked_rem(ALIGN) != Some(0) {
-            return Err(Error::InvalidArgument);
-        }
         // One read serves both checks: the allocated bit is in the size
         // word and the generation in the link word, and those are the two
         // halves of one header.
-        let (stored, raw) = self.header_of(link);
+        let (link, stored, raw) = self.block_behind(block.offset as usize)?;
         // The allocated bit FIRST: a free block's link word holds a next
         // pointer, and TREATING that as a generation is how this check would
         // fool itself. Having read it costs nothing; acting on it before the
@@ -787,8 +756,34 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         if stored != block.generation as usize {
             return Err(Error::Gone);
         }
-        self.free_at(link);
+        self.free_at(link, raw);
         Ok(())
+    }
+
+    /// `heapVALIDATE_BLOCK_POINTER`, and then the part it does not do: the
+    /// header behind a user offset, as `(block, link, raw size)`.
+    ///
+    /// Three refusals, one range check. An offset too small to have a header
+    /// behind it wraps to the top of the range, and no arena reaches there, so
+    /// the check that refuses an offset past the arena refuses it too.
+    ///
+    /// A block start is always aligned, so an offset that is not cannot name
+    /// one -- which catches an INTERIOR offset before the header it points at,
+    /// which is somebody's data, is believed. The low bits are tested on the
+    /// offset the caller gave and cleared on the one that is used: testing the
+    /// cleared one instead (`block != link`) makes the compiler substitute the
+    /// uncleared one back, and read the header a byte at a time.
+    fn block_behind(&self, user: usize) -> Result<(usize, usize, usize)> {
+        let link = user.wrapping_sub(Self::STRUCT_SIZE);
+        let block = link & !ALIGN.saturating_sub(1);
+        let (stored, raw) = self.header(block).ok_or(Error::InvalidArgument)?;
+        // `ALIGN` is a const generic, so nothing stops a caller instantiating
+        // it at 0. There is then no alignment to be on, and every free is
+        // refused.
+        if link & ALIGN.saturating_sub(1) != 0 || ALIGN == 0 {
+            return Err(Error::InvalidArgument);
+        }
+        Ok((block, stored, raw))
     }
 
     /// `vPortFree`, taking a bare offset — **the protection an address can
@@ -817,28 +812,22 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     pub fn free_raw(&mut self, offset: u64) -> Result<()> {
         // An address this target cannot hold is not one this heap handed out,
         // so the narrowing is one of the range checks.
-        let Some(link) = usize::try_from(offset)
-            .ok()
-            .and_then(|user| user.checked_sub(Self::STRUCT_SIZE))
-        else {
-            return Err(Error::InvalidArgument);
-        };
-        if link.saturating_add(Self::STRUCT_SIZE) > N || link.checked_rem(ALIGN) != Some(0) {
-            return Err(Error::InvalidArgument);
-        }
-        if !self.is_allocated(link) {
+        let user = usize::try_from(offset).map_err(|_| Error::InvalidArgument)?;
+        let (link, _, raw) = self.block_behind(user)?;
+        if (raw & Self::ALLOCATED_BIT) == 0 {
             return Err(Error::Gone);
         }
-        self.free_at(link);
+        self.free_at(link, raw);
         Ok(())
     }
 
     /// The part of `vPortFree` after the checks, shared by both entry points.
-    fn free_at(&mut self, link: usize) {
+    /// `raw` is the size word the checks read, allocated bit and all.
+    fn free_at(&mut self, link: usize, raw: usize) {
         // `heapFREE_BLOCK`. The size with the allocated bit cleared is what
         // gets written back, what the free total grows by, and what the
         // insert starts its coalesce from -- one number, read once.
-        let size = self.size_of(link);
+        let size = raw & !Self::ALLOCATED_BIT;
         self.set_raw_size(link, size);
         // Wrapping: this counts bytes of an arena of `N`, so it cannot
         // pass the top of a `usize`.
