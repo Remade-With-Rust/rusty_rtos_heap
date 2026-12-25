@@ -910,17 +910,14 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     #[must_use]
     pub fn offset_of(&self, pointer: *const u8) -> Option<u64> {
         let base = self.store.0.as_ptr() as usize;
-        let address = pointer as usize;
-        if address < base || address >= base.saturating_add(N) {
+        // One comparison for both ends. An address below the base wraps to at
+        // least `2^BITS - base`, and the arena lies below `2^BITS`, so that is
+        // `N` or more: too low and too high are the same answer.
+        let offset = (pointer as usize).wrapping_sub(base);
+        if offset >= N {
             return None;
         }
-        // The guard above already proves `address >= base`, so this
-        // subtraction cannot wrap -- but a proof the compiler cannot see
-        // is not one the lint will accept, and `checked_sub` says the
-        // same thing in a form that survives a refactor of the guard.
-        address
-            .checked_sub(base)
-            .and_then(|offset| u64::try_from(offset).ok())
+        u64::try_from(offset).ok()
     }
 
     // ---- the reporting the C exposes -----------------------------------
@@ -1167,6 +1164,35 @@ mod protector_tests {
         assert_eq!(heap.free(interior), Err(Error::InvalidArgument));
 
         assert_eq!(heap.free(block), Ok(()), "the real one still frees");
+    }
+
+    /// `offset_of` at both ends of the arena, and one step past each.
+    ///
+    /// One comparison answers for both, so the low side is the one to pin: an
+    /// address under the base has to wrap to something refused, not to
+    /// something small.
+    #[test]
+    fn a_pointer_from_outside_the_arena_has_no_offset() {
+        let mut heap = Heap::new();
+        let base = heap.address_of(0).expect("the first byte").as_ptr();
+        let end = base.wrapping_add(TOTAL);
+        assert_eq!(heap.offset_of(base), Some(0));
+        assert_eq!(
+            heap.offset_of(end.wrapping_sub(1)),
+            Some(TOTAL as u64 - 1),
+            "the last byte is in it"
+        );
+        for outside in [
+            end,
+            base.wrapping_sub(1),
+            base.wrapping_sub(TOTAL),
+            core::ptr::null_mut(),
+            core::ptr::null_mut::<u8>().wrapping_sub(1),
+        ] {
+            assert_eq!(heap.offset_of(outside), None);
+        }
+        assert_eq!(heap.address_of(TOTAL as u64), None);
+        assert_eq!(heap.address_of(u64::MAX), None);
     }
 
     /// An offset past the arena is refused rather than silently ignored.
