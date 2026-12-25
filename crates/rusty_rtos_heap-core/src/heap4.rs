@@ -435,21 +435,6 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
         self.write_word(offset, 1, value);
     }
 
-    /// Set the link of `iterator`, with `Self::NONE` standing for the `xStart`
-    /// sentinel that lives outside the arena.
-    ///
-    /// An offset rather than an `Option<usize>`: a `usize` has no niche, so
-    /// the option is two words and the walks that carry one wrote both of them
-    /// on every node they passed. `NONE` is already the arena's "nothing",
-    /// and it is all ones, which no offset into a region of `N` reaches.
-    fn set_next_from(&mut self, iterator: usize, value: usize) {
-        if iterator == Self::NONE {
-            self.start_next = value;
-        } else {
-            self.set_next(iterator, value);
-        }
-    }
-
     /// Point what pointed at the chosen block at `value`, answering what it
     /// used to point at -- which is the chosen block.
     ///
@@ -823,89 +808,56 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
 
     /// The part of `vPortFree` after the checks, shared by both entry points.
     /// `raw` is the size word the checks read, allocated bit and all.
-    fn free_at(&mut self, link: usize, raw: usize) {
-        // `heapFREE_BLOCK`. The size with the allocated bit cleared is what
-        // gets written back, what the free total grows by, and what the
-        // insert starts its coalesce from -- one number, read once.
+    ///
+    /// `prvInsertBlockIntoFreeList` is in here: an address-ordered insert that
+    /// coalesces with the block before and the block after. Both decisions are
+    /// made in registers and the surviving block's header is written once, at
+    /// the end, instead of once per decision.
+    fn free_at(&mut self, block: usize, raw: usize) {
+        // `heapFREE_BLOCK`.
         let size = raw & !Self::ALLOCATED_BIT;
-        self.set_raw_size(link, size);
         // Wrapping: this counts bytes of an arena of `N`, so it cannot
         // pass the top of a `usize`.
         self.free_bytes = self.free_bytes.wrapping_add(size);
-        self.insert_into_free_list(link, size);
         // Wrapping; see `alloc`.
         self.frees = self.frees.wrapping_add(1);
-    }
-
-    /// `prvInsertBlockIntoFreeList`: address-ordered insert that coalesces
-    /// with the block before and the block after.
-    /// Every node is read ONCE.
-    ///
-    /// Written the obvious way this walks the list asking each node for
-    /// its next pointer, then asks the SAME node again to advance — and
-    /// then asks the predecessor and the successor for their sizes two and
-    /// three more times while coalescing. Each of those is a bounds check
-    /// and a load of a header that was already in hand. Carrying the
-    /// header in a local instead is the same move as the walk in `alloc`,
-    /// and the reason is the same: what it removes is not the load, it is
-    /// everything wrapped around the load.
-    fn insert_into_free_list(&mut self, block: usize, size: usize) {
-        let mut insert = block;
-        // The caller has just read this -- it is the size it wrote back when
-        // it cleared the allocated bit.
-        let mut insert_size = size;
 
         // Walk to the position, which is the address order the whole
         // design rests on. `next` is carried rather than re-read.
-        let mut iterator = Self::NONE;
-        // The size of the node `iterator` names. The walk reads a whole
-        // header to advance -- `next_of` is `header_of` with the size half
-        // discarded -- and the node it read last is exactly the `previous`
-        // the coalesce below wants a size for. So it keeps it.
-        let mut previous_size = 0usize;
+        let mut previous = Self::NONE;
         let mut next = self.start_next;
-        while next < insert {
-            iterator = next;
-            let (link, raw) = self.header_of(next);
-            previous_size = raw & !Self::ALLOCATED_BIT;
-            next = link;
+        while next < block {
+            previous = next;
+            next = self.header_of(next).0;
         }
 
-        // Coalesce with the block BEFORE, if it ends exactly here.
-        // `xStart` can never satisfy this: it is not in the arena, which is
-        // why `iterator` reads `NONE` there rather than an offset.
-        //
-        // `previous_size` is live exactly when `iterator` is not `NONE`:
-        // both are written by the same pass of the loop above.
-        if iterator != Self::NONE && iterator.saturating_add(previous_size) == insert {
-            insert_size = previous_size.saturating_add(insert_size);
-            self.set_raw_size(iterator, insert_size);
-            insert = iterator;
+        let mut insert = block;
+        let mut insert_size = size;
+        if previous == Self::NONE {
+            // `xStart` is not in the arena, so there is nothing to merge with.
+            self.start_next = block;
+        } else {
+            let before = self.header_of(previous).1 & !Self::ALLOCATED_BIT;
+            if previous.saturating_add(before) == block {
+                // The block BEFORE ends exactly here: it grows, and the header
+                // this block had is dead. It is still read by the next free
+                // that names it, so its allocated bit has to go.
+                self.set_raw_size(block, size);
+                insert = previous;
+                insert_size = before.saturating_add(size);
+            } else {
+                self.set_next(previous, block);
+            }
         }
 
         // Coalesce with the block AFTER, unless that block is `pxEnd`,
         // which is a marker and must not be absorbed.
-        let following = next;
-        if insert.saturating_add(insert_size) == following {
-            if following == self.end {
-                self.set_next(insert, self.end);
-            } else {
-                let (after, following_raw) = self.header_of(following);
-                self.set_header(
-                    insert,
-                    after,
-                    insert_size.saturating_add(following_raw & !Self::ALLOCATED_BIT),
-                );
-            }
-        } else {
-            self.set_next(insert, following);
+        if insert.saturating_add(insert_size) == next && next != self.end {
+            let (after, following) = self.header_of(next);
+            next = after;
+            insert_size = insert_size.saturating_add(following & !Self::ALLOCATED_BIT);
         }
-
-        // Only relink when the block did not merge into its predecessor;
-        // if it did, the predecessor is already in the list.
-        if insert != iterator {
-            self.set_next_from(iterator, insert);
-        }
+        self.set_header(insert, next, insert_size);
     }
 
     // ---- the binding: offsets out, pointers in -------------------------
