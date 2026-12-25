@@ -83,16 +83,18 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
         // zero when it would wrap, which then fails the `> 0` test below — so
         // an overflowing request is refused rather than wrapping into a small
         // one that fits.
-        let wanted = match wanted.checked_rem(ALIGN) {
-            None | Some(0) => wanted,
-            // `unwrap_or_default` rather than a match, and the default IS
-            // the behaviour: `heapADD_WILL_OVERFLOW` sets the size to zero
-            // when rounding would wrap, and zero then fails the `> 0` test
-            // below. So an overflowing request is refused rather than
-            // wrapping into a small one that happens to fit.
-            Some(remainder) => wanted
-                .checked_add(ALIGN.saturating_sub(remainder))
-                .unwrap_or_default(),
+        let wanted = if ALIGN.is_power_of_two() {
+            // `portBYTE_ALIGNMENT` always is one, and then no remainder has
+            // to be asked about. A request that wraps lands under `ALIGN`,
+            // and the mask makes that the zero `heapADD_WILL_OVERFLOW` sets.
+            wanted.wrapping_add(ALIGN.wrapping_sub(1)) & !ALIGN.wrapping_sub(1)
+        } else {
+            match wanted.checked_rem(ALIGN) {
+                None | Some(0) => wanted,
+                Some(remainder) => wanted
+                    .checked_add(ALIGN.saturating_sub(remainder))
+                    .unwrap_or_default(),
+            }
         };
 
         // `( xWantedSize > 0 ) && !overflow && ( next + wanted < ADJUSTED )`.

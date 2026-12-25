@@ -221,3 +221,59 @@ fn every_address_is_on_the_port_alignment() {
     check::<1024>();
     check::<1021>();
 }
+
+/// `heap_1.c`'s arithmetic in 128 bits, where nothing can wrap: round the
+/// request up, refuse one that would not fit a `size_t`, refuse zero, and
+/// bound strictly under the adjusted size.
+fn as_the_c_says(wanted: usize, align: usize, next: usize, adjusted: usize) -> Option<usize> {
+    let (wide, step) = (wanted as u128, align.max(1) as u128);
+    let rounded = wide.div_ceil(step).saturating_mul(step);
+    let end = (next as u128).saturating_add(rounded);
+    (rounded > 0 && usize::try_from(rounded).is_ok() && end < adjusted as u128)
+        .then(|| usize::try_from(end).unwrap())
+}
+
+fn agrees_at_the_edges<const N: usize, const ALIGN: usize>() {
+    let mut heap = Heap1::<N, ALIGN>::new();
+    let mut next = 0;
+    let mut taken = 0;
+    for round in 0..4 {
+        for wanted in (0..40)
+            .chain(N.saturating_sub(40)..N.saturating_add(40))
+            .chain(usize::MAX - 40..=usize::MAX)
+            .chain([1 << 31, usize::MAX / 2, usize::MAX / 2 + 1])
+        {
+            let expected = as_the_c_says(wanted, ALIGN, next, Heap1::<N, ALIGN>::ADJUSTED_SIZE);
+            let before = heap.allocations();
+            let got = heap.alloc(wanted);
+            assert_eq!(
+                got,
+                expected.map(|_| next as u64),
+                "N={N} ALIGN={ALIGN} round={round} next={next} wanted={wanted}"
+            );
+            if let Some(end) = expected {
+                next = end;
+                taken = heap.allocations();
+                assert_eq!(taken, before.saturating_add(1));
+            }
+            assert_eq!(heap.next_free_byte(), next);
+            assert_eq!(heap.allocations(), taken);
+        }
+    }
+}
+
+/// The C's workload asks for 1 to 600 bytes, so it never comes near the end
+/// of a `size_t`, never asks for nothing, and has one alignment.
+#[test]
+fn every_edge_of_a_request_is_judged_as_the_c_judges_it() {
+    agrees_at_the_edges::<8192, 8>();
+    agrees_at_the_edges::<1024, 16>();
+    agrees_at_the_edges::<1024, 4>();
+    agrees_at_the_edges::<600, 1>();
+    agrees_at_the_edges::<600, 0>();
+    agrees_at_the_edges::<600, 12>();
+    agrees_at_the_edges::<9, 8>();
+    agrees_at_the_edges::<8, 8>();
+    agrees_at_the_edges::<4, 8>();
+    agrees_at_the_edges::<0, 8>();
+}
