@@ -159,7 +159,9 @@ impl<const BLOCK: usize, const BLOCKS: usize> Pool<BLOCK, BLOCKS> {
     /// A pop. There is no size to compare, no block to split and no list to
     /// walk, which is the entire reason this exists.
     pub fn alloc(&mut self) -> Option<Slot> {
-        let top = self.top.checked_sub(1)?;
+        // An empty pool wraps to the top of the range, which is past the end
+        // of the stack: one bounds check is both questions.
+        let top = self.top.wrapping_sub(1);
         let index = *self.free.get(top)?;
         let at = usize::from(index);
         let generation = *self.generation.get(at)?;
