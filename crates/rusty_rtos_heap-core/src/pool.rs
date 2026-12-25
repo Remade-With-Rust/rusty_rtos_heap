@@ -14,8 +14,8 @@
 //! size to compare, no block to split, no neighbour to coalesce and no list
 //! to walk — `alloc` is a pop and `free` is a push.
 //!
-//! Measured against the same instrument, in the band the general path is
-//! weakest at:
+//! Measured against the same instrument on 2026-09-21, before `heap_4`'s
+//! 2026-12 rework, in the band the general path is weakest at:
 //!
 //! | | Ir per alloc/free pair |
 //! |---|---:|
@@ -28,12 +28,9 @@
 //! # And the gap is WIDER on the part that ships
 //!
 //! Every Kairos target is 32-bit and the machine those numbers were taken on
-//! is not, so they understate the case. Built for `i686-unknown-linux-gnu`,
-//! the same `bench/heap4-ir` workload costs **1.95x** its host figure while
-//! `bench/pool-ir` costs **1.08x** -- because this file indexes with `u16`
-//! and [`crate::Heap4`] carries `u64` offsets, which are two or three
-//! instructions each on a 32-bit register file. On the target the pool is
-//! **73.9%** fewer instructions rather than 55.2%.
+//! is not. On `bench/pool-ir`'s workload with sizes of 256 to 512, the pool is
+//! **61.5%** fewer instructions than [`crate::Heap4`] on the x86-64 host and
+//! **66.5%** fewer built for `i686-unknown-linux-gnu` (2026-12-24).
 //!
 //! # The RAM cost is an identity
 //!

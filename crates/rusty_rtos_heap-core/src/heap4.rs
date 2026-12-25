@@ -60,7 +60,7 @@ const fn align_up(value: usize, align: usize) -> usize {
 /// canary so a corrupted one is not a usable address.
 ///
 /// **Two of those three do not transfer, and the third does not need to.**
-/// This heap holds bounds-checked `u64` offsets in a crate that is
+/// This heap holds bounds-checked offsets in a crate that is
 /// `#![forbid(unsafe_code)]`: a corrupted offset is a wrong answer, never a
 /// write to an address an attacker chose. Transcribing the canary would be
 /// carrying a mitigation across to a bug class the representation already
