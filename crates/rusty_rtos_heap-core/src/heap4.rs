@@ -535,8 +535,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     ///   `configASSERT( pxEnd == NULL )` under the comment "Can only call
     ///   once!".
     /// * [`Error::InvalidArgument`] — no regions, a region that does not fit
-    ///   the arena, one too small to hold its own end marker, or regions
-    ///   **out of address order**.
+    ///   the arena, one too small to hold its own end marker, or regions that
+    ///   overlap or are **out of address order**.
     ///
     /// That last one is the C's behaviour and not a convenience of ours:
     ///
@@ -584,9 +584,12 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
                 return Err(Error::InvalidArgument);
             }
 
-            // Increasing start addresses, which the C asserts rather than sorts.
+            // Increasing start addresses, which the C asserts rather than
+            // sorts -- and past the previous marker, not merely past where it
+            // starts: laying a block out on it would overwrite it. Wrapping:
+            // a marker ends inside the arena.
             if let Some(previous) = previous_end {
-                if start <= previous {
+                if start < previous.wrapping_add(Self::STRUCT_SIZE) {
                     return Err(Error::InvalidArgument);
                 }
             }
@@ -1314,6 +1317,29 @@ mod protector_tests {
             assert_eq!(heap.free(x), Ok(()));
             assert!(heap.alloc(64).is_some());
         }
+    }
+
+    /// A region may not start on the marker of the one before it.
+    ///
+    /// Judged by address order alone it can: the marker is a header, and a
+    /// 16-byte one on 8-byte alignment has a second boundary inside it. The
+    /// block laid out there would write over the marker's size.
+    #[test]
+    fn a_region_on_the_marker_before_it_is_refused() {
+        fn pair<const WIDE: usize>(second: usize) -> Result<(), Error> {
+            let mut heap: Heap4<512, ALIGN, WIDE> = Heap4::new();
+            let regions = [
+                super::Region::new(0, 104),
+                super::Region::new(second, 512 - second),
+            ];
+            heap.define_regions(&regions)
+        }
+        // The marker is at 88, and runs to 104: that is where the next may go.
+        assert_eq!(pair::<16>(96), Err(Error::InvalidArgument));
+        assert_eq!(pair::<16>(104), Ok(()), "abutting is allowed");
+        // Eight bytes at 96, so the same.
+        assert_eq!(pair::<8>(96), Err(Error::InvalidArgument));
+        assert_eq!(pair::<8>(104), Ok(()));
     }
 
     /// An offset past the arena is refused rather than silently ignored.
