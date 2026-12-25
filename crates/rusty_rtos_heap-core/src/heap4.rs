@@ -662,7 +662,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             // so walking past it fails the RANGE check -- the same check, and
             // the same `None`, that a link pointing out of the arena gets.
             // The allocated bit is not masked off here: a free block has it
-            // clear, so one that does not is the corrupt list tested below.
+            // clear, so one that does not is a corrupt size, tested below.
             let (next, raw) = self.header(block)?;
             if raw >= size {
                 break (next, raw);
@@ -675,9 +675,11 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             previous = block;
             block = Self::on_word(next);
         };
-        // `pxEnd` is a marker and an allocated block is somebody's. Neither
-        // can be on the list with room in it unless a header was overwritten.
-        if block == self.end || (raw & Self::ALLOCATED_BIT) != 0 {
+        // `pxEnd` is a marker, an allocated block is somebody's, and no block
+        // runs past `pxEnd`. None of the three can be on the list with room in
+        // it unless a header was overwritten. The second comparison is two of
+        // them: a size with the allocated bit in it is more than any room.
+        if block >= self.end || raw > self.end.wrapping_sub(block) {
             return None;
         }
 
@@ -1340,6 +1342,41 @@ mod protector_tests {
         // Eight bytes at 96, so the same.
         assert_eq!(pair::<8>(96), Err(Error::InvalidArgument));
         assert_eq!(pair::<8>(104), Ok(()));
+    }
+
+    /// A block may not be handed out past the end of the arena.
+    ///
+    /// A free block's size is a word in the arena like any other, so an
+    /// overrun can make it say anything. Believing it lends the caller memory
+    /// that is not this heap's, which is the one thing worse than refusing.
+    #[test]
+    fn a_block_that_claims_to_pass_the_end_is_refused() {
+        let mut heap = Heap::new();
+        // Fill it, then free every other block: plenty free, no two together.
+        let mut held = [None; 200];
+        for cell in &mut held {
+            *cell = heap.alloc(64);
+        }
+        for block in held.iter().step_by(2).flatten() {
+            assert_eq!(heap.free(*block), Ok(()));
+        }
+        assert!(heap.free_bytes() > 2048);
+        assert_eq!(heap.alloc(1024), None, "it is all in small pieces");
+
+        // The last piece, overwritten to look large enough.
+        let mut last = heap.start_next;
+        while heap.next_of(last) != heap.end {
+            last = heap.next_of(last);
+        }
+        let room = heap.end - last;
+        for claims in [room + ALIGN, 2048, TOTAL, Heap::ALLOCATED_BIT - ALIGN] {
+            heap.set_raw_size(last, claims);
+            assert_eq!(heap.alloc(1024), None, "claims {claims} of {room}");
+            assert_eq!(heap.alloc(room), None, "claims {claims} of {room}");
+        }
+        // And what is really there is still to be had.
+        heap.set_raw_size(last, room);
+        assert!(heap.alloc(room - Heap::STRUCT_SIZE).is_some());
     }
 
     /// An offset past the arena is refused rather than silently ignored.
