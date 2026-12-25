@@ -30,8 +30,8 @@ chosen, the free bytes remaining and the minimum ever free.
   compiler asserts on all four bare-metal targets that it does not grow with
   the arena.
 - **And a `Pool`, for the allocation an RTOS actually makes**: one block
-  size, served from a pre-sized arena. **61.5% fewer instructions than
-  `heap_4` on the host and 66.5% fewer at the 32-bit width that ships**, on
+  size, served from a pre-sized arena. **63.3% fewer instructions than
+  `heap_4` on the host and 61.6% fewer at the 32-bit width that ships**, on
   the identical workload with identical allocation and free counts.
 
 **Known gaps.** `heap_3` is built, but it cannot be proven against the C the
@@ -238,37 +238,36 @@ all.
 ### `Pool`, and the question it declines to answer
 
 `heap_4` answers a general question — any size, any order, coalescing — and
-its cost **is** that generality. Four attempts to make that file 50% faster
-are in the ledger with their numbers, and the decomposition says why none
-could be: the largest identifiable lever is the first-fit walk at 14.8%.
-There is no 50% in that file.
+its cost **is** that generality. It has been made much cheaper since this was
+first written (every step is in the ledger), and it is still a list to walk, a
+block to split and two neighbours to look at.
 
-There is one in the question. TCBs, queue items, timer records and event
-blocks are **one size, known when the system is declared** — which is what
+There is more to be had in the question. TCBs, queue items, timer records and
+event blocks are **one size, known when the system is declared** — which is what
 this package's charter already calls static allocation first-class. A pool
 serves one size from a pre-sized arena, so there is no size to compare, no
 block to split, no neighbour to coalesce and no list to walk. `alloc` is a
 pop and `free` is a push.
 
-Measured on `bench/pool-ir`, which is `bench/heap4-ir` with one thing changed
-— which allocator answers. Same LCG, same seed, same 48-slot pattern, same
-20,000 operations, and **identical allocation and free counts on both arms**
-(10,014 and 9,986), which is what makes the two numbers a comparison rather
-than two numbers:
+Measured on `bench/bands-ir` under callgrind, one binary in which one thing
+changes: which allocator answers. Same LCG, same seed, same 48-slot pattern,
+same 20,000 operations, and **identical allocation and free counts in every
+arm** (10,014 and 9,986), which is what makes the numbers a comparison:
 
 | | Ir total | Ir/op | |
 |---|---:|---:|---|
-| `heap_4`, restricted to 256..=512 | 3,047,101 | 152.36 | |
-| **`Pool<512, 48>`, same workload** | **1,171,857** | **58.59** | **−61.5%** |
+| x86-64: `heap_4`, sizes 256..=512 | 3,199,114 | 159.96 | |
+| **x86-64: `Pool<512, 48>`** | **1,175,192** | **58.76** | **−63.3%** |
+| i686, 8-byte header: `heap_4`, sizes 256..=512 | 3,352,549 | 167.63 | |
+| **i686: `Pool<512, 48>`** | **1,288,160** | **64.41** | **−61.6%** |
 
 512 is the unflattering end to measure at: a pool pays for the size it was
 declared with whatever is asked.
 
-**At the width that actually ships the gap is wider.** Every Kairos target is
-32-bit; the host is not. Built for `i686-unknown-linux-gnu`, the `heap_4` row
-costs **1.30×** its host figure (3,958,070) and the pool only **1.13×**
-(1,324,547), so there `Pool` is **66.5%** fewer instructions. It was 73.9%
-while `heap_4` carried `u64` offsets, a register pair each on such a part.
+**The i686 rows are the ones to size a part by.** Every Kairos target is 32-bit
+and has the 8-byte header; the host is not and does not. The lead was once
+quoted as 73.9% there. That was while `heap_4` carried `u64` offsets, a register
+pair each on such a part, and with the host's 16-byte header.
 
 #### What it costs to have, stated rather than buried
 
@@ -276,7 +275,7 @@ One block size. A capacity fixed at compile time. No coalescing, and no
 borrowing from a neighbour that has room. A pool cannot serve a request it
 was not sized for. That is the whole trade: it is faster **because** the
 question is narrower, not because the allocator is cleverer. It does not
-replace `heap_4` and does not touch it — `heap4.rs` is untouched and its
+replace `heap_4` and shares no code with it, and `heap_4`'s
 byte-exact differential still passes.
 
 #### The RAM cost is an identity here too

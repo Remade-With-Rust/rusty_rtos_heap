@@ -540,7 +540,7 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     ///
     /// Regions are sub-ranges of this arena, and the space BETWEEN them must
     /// be left alone. That is not bookkeeping: coalescing in
-    /// [`Self::insert_into_free_list`] is an address comparison, and what
+    /// [`Self::free`] is an address comparison, and what
     /// stops two regions merging into one is that the first one's end is not
     /// the second one's start. Declare regions that abut and they will
     /// coalesce, correctly, because then they are one region.

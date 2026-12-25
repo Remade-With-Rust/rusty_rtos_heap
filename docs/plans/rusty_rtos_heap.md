@@ -40,8 +40,8 @@ everything else, so each of its claims names its evidence:
 
 | claim | evidence |
 |---|---|
-| 61.5% fewer instructions than `heap_4` on its own band (2026-12-24; 55.2% before `heap_4`'s rework) | `bench/pool-ir`, identical LCG/seed/pattern and **identical allocation and free counts** (10,014 and 9,986) |
-| 66.5% at the 32-bit width that ships (73.9% before the rework) | the same benches built for `i686-unknown-linux-gnu`; `heap4-ir` costs 1.30x its host figure, `pool-ir` 1.13x |
+| 63.3% fewer instructions than `heap_4` on its own band (2026-12-25; 55.2% before `heap_4`'s rework) | `bench/bands-ir`, identical LCG/seed/pattern and **identical allocation and free counts** (10,014 and 9,986) |
+| 61.6% at the 32-bit width and with the 8-byte header that ship (73.9% before the rework, with the host's 16-byte header) | the same bench built for `i686-unknown-linux-gnu`, its `narrow` mode |
 | `total = arena + tables + scalars`, remainder 0 | `tests/ram_table.rs::the_pool_ram_table_decomposes_exactly` |
 | seven bytes per block, independent of block size AND count | the same test, asserted across six geometries |
 | a stale handle cannot read the block that replaced it | `pool.rs::a_stale_handle_cannot_read_the_block_that_replaced_it`, which fails when the generation bump is removed -- the double-free test does not, so it is the one that proves the generation |
@@ -68,7 +68,7 @@ could reasonably conclude the package is finished.
 | `heap_5` | **built and proven** -- 20,000 operations over three regions |
 | `heap_3` seam over the global allocator | **built** -- no differential is possible; the accounting reconciles over 20,000 operations (`tests/heap3.rs`) |
 | the protector | **needs a decision before it needs code** — see below |
-| `Pool`, which K4 did not scope | **built, proven and measured (2026-09-21)** — not a FreeRTOS file and it does not pretend to be. Seven unit tests, the generation poison-proven, a RAM identity with remainder 0 and a constant seven bytes per block, and 55.2% fewer instructions than `heap_4` on the host / **73.9% at the 32-bit width every target has**, on the identical workload with identical allocation and free counts |
+| `Pool`, which K4 did not scope | **built, proven and measured (2026-09-21)** — not a FreeRTOS file and it does not pretend to be. Seven unit tests, the generation poison-proven, a RAM identity with remainder 0 and a constant seven bytes per block, and 63.3% fewer instructions than `heap_4` on the host / **61.6% at the 32-bit width every target has** (2026-12-25; 55.2% and 73.9% when it was built, before `heap_4`'s rework), on the identical workload with identical allocation and free counts |
 
 ### The method is already proven, so reuse it rather than reinvent it
 

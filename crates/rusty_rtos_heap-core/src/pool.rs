@@ -25,12 +25,13 @@
 //!
 //! Flat in size, because nothing here depends on the size.
 //!
-//! # And the gap is WIDER on the part that ships
+//! # And at the width that ships
 //!
 //! Every Kairos target is 32-bit and the machine those numbers were taken on
-//! is not. On `bench/pool-ir`'s workload with sizes of 256 to 512, the pool is
-//! **61.5%** fewer instructions than [`crate::Heap4`] on the x86-64 host and
-//! **66.5%** fewer built for `i686-unknown-linux-gnu` (2026-12-24).
+//! is not. On `bench/bands-ir`'s workload with sizes of 256 to 512, the pool is
+//! **63.3%** fewer instructions than [`crate::Heap4`] on the x86-64 host and
+//! **61.6%** fewer built for `i686-unknown-linux-gnu` with `heap_4`'s 8-byte
+//! header, which is the one a 32-bit part has (2026-12-25).
 //!
 //! # The RAM cost is an identity
 //!
@@ -55,7 +56,8 @@
 //!
 //! [`Slot`] carries a generation, and freeing bumps it. A handle to a block
 //! that has since been freed names a generation that no longer exists, so a
-//! double free is [`Error::Gone`] rather than a corrupted free list — the
+//! double free is [`Error::Gone`](rusty_rtos_core::error::Error::Gone) rather
+//! than a corrupted free list — the
 //! same discipline [`crate::Heap4`]'s [`crate::heap4::Block`] uses, and for
 //! the same reason: in a `forbid(unsafe)` crate the handle is the only place
 //! a use-after-free can be caught.
