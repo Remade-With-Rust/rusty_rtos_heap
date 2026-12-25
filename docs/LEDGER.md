@@ -15,29 +15,30 @@ on every heap_4 and heap_5 row except `w_mix`, which is `LINK = 16`. These are
 instruction counts, not times.
 
 **Before** is the library at `9df06a7`, the commit that adds the bench.
-**After** is `52fc803`, with every defect fix and its cost included: a review of
-`72d9b3b` found that alloc could still go round a corrupt list for ever, and
-three smaller things, and the four fixes for them move this table a little.
+**After** is `7073125`, with every defect fix and its cost included. Two reviews
+moved this table a little: the four fixes after `72d9b3b`, the first of them for
+an alloc that could still go round a corrupt list for ever, and the two after
+`aa374a7`.
 `c_mix` was counted with the bench of `93821d0`, which stops its anchor depending
 on where the arena is linked.
 
 | row | before | after | |
 |---|---:|---:|---:|
-| `h4_mix` | 6,325,601 | 2,647,365 | -58.1% |
-| `h4_pair` | 7,100,038 | 2,900,037 | -59.2% |
-| `h4_walk` | 10,186,022 | 2,954,022 | -71.0% |
-| `h4_exact` | 980,623 | 446,223 | -54.5% |
-| `st_long` | 1,532,813 | 566,213 | -63.1% |
-| `st_short` | 1,320,013 | 660,013 | -50.0% |
+| `h4_mix` | 6,325,601 | 2,661,102 | -57.9% |
+| `h4_pair` | 7,100,038 | 2,920,038 | -58.9% |
+| `h4_walk` | 10,186,022 | 2,955,022 | -71.0% |
+| `h4_exact` | 980,623 | 452,623 | -53.8% |
+| `st_long` | 1,532,813 | 566,813 | -63.0% |
+| `st_short` | 1,320,013 | 720,013 | -45.5% |
 | `h4_refuse` | 790,205 | 735,083 | -7.0% |
-| `w_mix` | 9,211,974 | 3,304,049 | -64.1% |
-| `c_mix` | 5,822,314 | 2,235,438 | -61.6% |
+| `w_mix` | 9,211,974 | 3,425,742 | -62.8% |
+| `c_mix` | 5,822,314 | 2,240,214 | -61.5% |
 | `c_refuse` | 535,020 | 420,020 | -21.5% |
-| `fw_mix` | 16,779,223 | 5,370,667 | -68.0% |
-| `h5_new4` | 485,815 | 461,615 | -5.0% |
-| `h5_new1` | 448,215 | 442,815 | -1.2% |
-| `h5_bad` | 530,826 | 516,426 | -2.7% |
-| `h5_mix` | 6,625,507 | 2,673,193 | -59.7% |
+| `fw_mix` | 16,779,223 | 5,364,703 | -68.0% |
+| `h5_new4` | 485,815 | 466,415 | -4.0% |
+| `h5_new1` | 448,215 | 445,215 | -0.7% |
+| `h5_bad` | 530,826 | 517,026 | -2.6% |
+| `h5_mix` | 6,625,507 | 2,902,482 | -56.2% |
 | `pool_mix` | 1,250,185 | 1,200,209 | -4.0% |
 | `pool_burst` | 2,044,019 | 1,949,619 | -4.6% |
 | `pool_bytes` | 1,960,033 | 1,960,033 | 0 |
@@ -94,38 +95,58 @@ that moved, in either direction, is in the commit's body.
 | `bfc754c` | a link one to three past its own block still sent alloc round for ever | `h4_exact` +0.7%, `h4_pair` +0.7%, `h4_mix` and `w_mix` +0.05%; `h4_walk` 0, `c_mix` -0.3%, `h5_mix` -0.3%, `fw_mix` -0.2% |
 | `48b6c71` | at `LINK = 16` on a 32-bit part, `a239ac0` let data with a high half pass for an allocated block | none: `w_mix` -0.4% |
 | `bbaef28` | a region could be too small for its block's header, which then went over the marker | none: 27 rows unmoved |
-| `52fc803` | a corrupt size could hand out a block across the gap between regions, or over live ones up to the next free block | `c_mix` +0.8%, `h4_exact` +0.7%, `h4_pair` +0.7%, `h5_mix` +0.7%, `h4_mix` +0.4%, `fw_mix` +0.4%, `w_mix` +0.3% |
+| `52fc803` | a corrupt size could hand out a block over live ones and past the next free block; across the gap between regions too, but it closed that only for a region nothing had been freed in | `c_mix` +0.8%, `h4_exact` +0.7%, `h4_pair` +0.7%, `h5_mix` +0.7%, `h4_mix` +0.4%, `fw_mix` +0.4%, `w_mix` +0.3% |
+| `a4c22cb` | the rest of that: one alloc and one free took a region's marker off the list, and the gap was then inside the bound; and a size written over a marker was believed | `st_short` +9.1%, `h5_mix` +8.6%, `h4_exact` +1.4%, `h5_new4` +1.0%, `h4_pair` +0.7%, `h4_mix` +0.5%, `h5_new1` +0.5%, `w_mix` +0.4%, `c_mix` +0.2%, `h5_bad` and `st_long` +0.1%, `h4_walk` +0.03%; `fw_mix` -0.1%. Eight bytes of RAM a heap |
+| `5ef3273` | what `48b6c71` left: at `LINK = 16` on a 32-bit part, data with bit 31 set and nothing above it still passed for an allocated block | `w_mix` +3.3% |
 
-Still not caught: a wrong size that ends before the next free block, and a size
-written over the marker between two regions. Nothing in the header says what
-either should have been.
+What holds now: no single wrong size, in the header of a free block, a live block
+or a marker, puts a block across the gap between two regions. It is held to a
+link, so it holds where the link is right.
 
-The last four were run against `72d9b3b` in 20,000 random runs for each of three
-geometries, one arena and several regions, on x86-64 and i686: every offset,
+Still not caught: a wrong size that ends before the next free block, which stays
+inside its region; and two wrong words, a size and the link that bounds it, which
+can reach a gap. No bound outside the arena says where a region ends, and nothing in the header says
+what either word should have been. 20,000 random heaps with arbitrary words of
+the arena overwritten reached a gap in 2 at `LINK = 8`, on x86-64 and on i686.
+
+The four before those were run against `72d9b3b` in 20,000 random runs for each
+of three geometries, one arena and several regions, on x86-64 and i686: every offset,
 generation, counter and list shape the same, and the only region lists judged
 differently were the ones `bbaef28` is about. 20,000 more runs of each with words
 of the arena overwritten at random gave no hang and no block past the arena; the
-same runs hang on `72d9b3b`.
+same runs hang on `72d9b3b`. The last two were run the same way against
+`aa374a7`, 20,000 heaps for each header width on x86-64 and i686: every offset,
+generation, error, counter and list shape the same, so the count of free blocks
+is still the C's although the markers stay on the list.
+
+`48b6c71` and `5ef3273` matter only where a `usize` is four bytes. The rule they
+come to is two functions of the register's width, tested on every host; the heap
+itself is tested on `i686-pc-windows-msvc`, which CI has a job for. `8550eff` is
+tested by `tests/pointers.rs`, which fails without it under Miri and only there,
+and CI has a job for that. Neither job has run on GitHub yet; both commands have
+been run here.
 
 ### On a 64-bit host heap_4 costs more than it did
 
 The work was steered by rv32. The same differential workload (`bench/heap4-ir`
 and `bench/pool-ir`, `-O3`, LTO, callgrind, checksum and counts equal) at both
-ends of the branch, counted again in one sitting on 2026-12-25:
+ends of the branch. heap_4 was counted again after `7073125`; its start, and the
+pool, which has not changed, are from the sitting before, whose count of
+`52fc803` came out within 0.01%:
 
 | | before | after | |
 |---|---:|---:|---:|
-| heap_4, i686 | 4,915,452 | 3,953,284 | -19.6% |
-| heap_4, x86-64 | 2,515,924 | 2,847,539 | **+13.2%** |
+| heap_4, i686, `LINK = 16` | 4,915,452 | 4,169,557 | -15.2% |
+| heap_4, x86-64 | 2,515,924 | 2,897,517 | **+15.2%** |
 | pool, i686 | 1,284,842 | 1,324,849 | **+3.1%** |
 | pool, x86-64 | 1,192,203 | 1,172,163 | -1.7% |
 
 Three commits put x86-64 up: `9baaa7a`, the cyclic-link fix, by 260,690;
 `9f7f1e6`, the mask that proves alignment on a machine that never needed the
 proof, by 232,632; and `9941234`, the field order, by 211,779. The wins between
-them took 296,000 back, and the last four fixes take 77,503 off x86-64 and put
-72,259 on i686. The pool's rise on i686 is `b099446` and `ded8924`. No 64-bit or
-x86 part ships, so nothing was traded for these.
+them took 296,000 back. The four fixes up to `52fc803` take 77,503 off x86-64
+and put 72,259 on i686; the last two put 49,958 on x86-64 and 216,003 on i686.
+The pool's rise on i686 is `b099446` and `ded8924`. No 64-bit or x86 part ships, so nothing was traded for these.
 
 ### The pool against heap_4, from a bench that is in the repo
 
@@ -134,13 +155,14 @@ and 9,986 frees in every arm:
 
 | | heap_4 | pool | |
 |---|---:|---:|---:|
-| x86-64, `LINK = 16` | 3,199,114 | 1,175,192 | -63.3% |
-| i686, `LINK = 8`, the geometry that ships | 3,352,549 | 1,288,160 | -61.6% |
-| i686, `LINK = 16` | 4,056,885 | 1,288,160 | -68.2% |
+| x86-64, `LINK = 16` | 3,177,172 | 1,175,234 | -63.0% |
+| i686, `LINK = 8`, the geometry that ships | 3,437,974 | 1,290,524 | -62.5% |
+| i686, `LINK = 16` | 4,226,288 | 1,290,524 | -69.5% |
 
 This replaces -61.5% and -66.5%, which came from an edited `heap4-ir` that was
 never committed, and which used the 16-byte header at both widths. With the
 header a 32-bit part has, the pool's lead is no wider there than on the host.
+Counted after `7073125`; at `52fc803` the three were -63.3%, -61.6% and -68.2%.
 
 ### Refuted, with numbers
 
@@ -158,6 +180,11 @@ header a 32-bit part has, the pool's lead is no wider there than on the host.
 | own-header link fix: compare the cleared link, then follow it | `h4_pair` +11.2%, `h4_walk` +7.3% |
 | own-header link fix: `NONE` for `xStart` in the carried bound | `h4_exact` +3.6%, or `c_mix` +1.4% with the test in `relink` |
 | gap fix: the new comparison beside the two old ones | `h4_pair` +1.4%, against +0.7% |
+| marker fix: the bit in the marker's own link, and `alloc` always testing it | `h4_pair` +3.5%, `h4_exact` +2.2%, `st_short` +9.1% to +45.5%, `h5_mix` +7.6%; against +0.7%, +1.4%, +9.1%, +8.6% |
+| marker fix: count the folded markers during the walk of `free_list_shape` | `st_short` +30.3%, `st_long` +7.5%; against +9.1%, +0.1% |
+| marker fix: fold the marker in line, not in a cold call | `h4_pair` +1.4%, `h4_exact` +2.2%; against +0.7%, +1.4% |
+| wide size fix: keep the allocated bit at bit 63 in the arena | `w_mix` +16.6%, against +3.3% |
+| wide size fix: the size in both halves, not its complement | `w_mix` +2.3%, but a word of all ones is then an allocated block |
 | region fix: `end < start + header` with no constant to fold it | `h5_new4` +1.0%, against 0 |
 | build `Heap5` inside its `Result` | `h5_bad` +155%, `h5_new4` +0.2% |
 | both header words of a region in one store | `h5_new4` +0.35% |
@@ -170,13 +197,13 @@ header a 32-bit part has, the pool's lead is no wider there than on the host.
 
 ### Bookkeeping
 
-`size_of::<Heap4<1024, 8, 8>>() - 1024` is **32** bytes on rv32imac and
-thumbv7em and **56** on x86-64. The README said 56 for all of them. Heap1 is 8
-and 16.
+`size_of::<Heap4<1024, 8, 8>>() - 1024` is **40** bytes on rv32imac and
+thumbv7em and **64** on x86-64. It was 32 and 56 until `a4c22cb`, which added a
+word, and the README once said 56 for all of them. Heap1 is 8 and 16.
 
 ### Gate
 
-`cargo test --workspace`: 57 passed, the committed C traces unchanged; 58 with
+`cargo test --workspace`: 65 passed, the committed C traces unchanged; 66 with
 `--target i686-pc-windows-msvc`, where one test needs a four-byte `usize`. Clippy
 with `-D warnings` and `cargo fmt --check`: clean. `cargo check` of both crates,
 with and without `alloc`, on `thumbv7em-none-eabihf` and

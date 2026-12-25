@@ -33,7 +33,7 @@ pub mod heap5;
 /// general question and its cost is that generality; most RTOS allocation
 /// -- TCBs, queue items, timer records, event blocks -- is one size known
 /// when the system is declared, and that question is far cheaper to answer.
-/// 63.3% fewer instructions than `heap_4` on the x86-64 host, 61.6% built for
+/// 63.0% fewer instructions than `heap_4` on the x86-64 host, 62.5% built for
 /// a 32-bit one with the header every Kairos target has (2026-12-25).
 pub mod pool;
 

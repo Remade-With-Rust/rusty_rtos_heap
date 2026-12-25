@@ -30,8 +30,8 @@ chosen, the free bytes remaining and the minimum ever free.
   compiler asserts on all four bare-metal targets that it does not grow with
   the arena.
 - **And a `Pool`, for the allocation an RTOS actually makes**: one block
-  size, served from a pre-sized arena. **63.3% fewer instructions than
-  `heap_4` on the host and 61.6% fewer at the 32-bit width that ships**, on
+  size, served from a pre-sized arena. **63.0% fewer instructions than
+  `heap_4` on the host and 62.5% fewer at the 32-bit width that ships**, on
   the identical workload with identical allocation and free counts.
 
 **Known gaps.** `heap_3` is built, but it cannot be proven against the C the
@@ -256,10 +256,10 @@ arm** (10,014 and 9,986), which is what makes the numbers a comparison:
 
 | | Ir total | Ir/op | |
 |---|---:|---:|---|
-| x86-64: `heap_4`, sizes 256..=512 | 3,199,114 | 159.96 | |
-| **x86-64: `Pool<512, 48>`** | **1,175,192** | **58.76** | **−63.3%** |
-| i686, 8-byte header: `heap_4`, sizes 256..=512 | 3,352,549 | 167.63 | |
-| **i686: `Pool<512, 48>`** | **1,288,160** | **64.41** | **−61.6%** |
+| x86-64: `heap_4`, sizes 256..=512 | 3,177,172 | 158.86 | |
+| **x86-64: `Pool<512, 48>`** | **1,175,234** | **58.76** | **−63.0%** |
+| i686, 8-byte header: `heap_4`, sizes 256..=512 | 3,437,974 | 171.90 | |
+| **i686: `Pool<512, 48>`** | **1,290,524** | **64.53** | **−62.5%** |
 
 512 is the unflattering end to measure at: a pool pays for the size it was
 declared with whatever is asked.
