@@ -551,8 +551,8 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
     ///   `configASSERT( pxEnd == NULL )` under the comment "Can only call
     ///   once!".
     /// * [`Error::InvalidArgument`] — no regions, a region that does not fit
-    ///   the arena, one too small to hold its own end marker, or regions that
-    ///   overlap or are **out of address order**.
+    ///   the arena, one too small to hold a block's header and its own end
+    ///   marker, or regions that overlap or are **out of address order**.
     ///
     /// That last one is the C's behaviour and not a convenience of ours:
     ///
@@ -599,6 +599,14 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             if end <= start {
                 return Err(Error::InvalidArgument);
             }
+            // A block is at least its header: a smaller one would have it
+            // written over the marker. Both ends are on `ALIGN`, so with a
+            // header no wider than that the test above has already said so,
+            // and that is the geometry that ships.
+            let block_size = end.wrapping_sub(start);
+            if Self::STRUCT_SIZE > ALIGN && block_size < Self::STRUCT_SIZE {
+                return Err(Error::InvalidArgument);
+            }
 
             // Increasing start addresses, which the C asserts rather than
             // sorts -- and past the previous marker, not merely past where it
@@ -613,7 +621,6 @@ impl<const N: usize, const ALIGN: usize, const LINK: usize> Heap4<N, ALIGN, LINK
             self.set_raw_size(end, 0);
             self.set_next(end, Self::NONE);
 
-            let block_size = end.saturating_sub(start);
             self.set_raw_size(start, block_size);
             self.set_next(start, end);
 
@@ -1476,6 +1483,37 @@ mod protector_tests {
         // Eight bytes at 96, so the same.
         assert_eq!(pair::<8>(96), Err(Error::InvalidArgument));
         assert_eq!(pair::<8>(104), Ok(()));
+    }
+
+    /// A region must have room for a block's header, not merely for a byte.
+    ///
+    /// The marker's place is aligned down to `ALIGN`, so where a header is
+    /// wider than that the block below it can come out smaller than the header
+    /// it needs, and writing that header writes over the marker. Every start
+    /// and size in a small arena: what is accepted has to leave its marker
+    /// alone.
+    #[test]
+    fn a_region_too_small_for_a_header_is_refused() {
+        fn every<const BOUNDARY: usize, const WIDE: usize>() -> usize {
+            const SMALL: usize = 96;
+            let mut accepted = 0;
+            for start in 0..SMALL {
+                for size in 0..=SMALL - start {
+                    let mut heap: Heap4<SMALL, BOUNDARY, WIDE> = Heap4::new();
+                    if heap.define_regions(&[super::Region::new(start, size)]) == Ok(()) {
+                        accepted += 1;
+                        let what = (BOUNDARY, WIDE, start, size);
+                        let none = Heap4::<SMALL, BOUNDARY, WIDE>::NONE;
+                        assert_eq!(heap.header_of(heap.end), (none, 0), "{what:?}");
+                        assert!(heap.free_bytes() >= WIDE, "{what:?}");
+                    }
+                }
+            }
+            accepted
+        }
+        for accepted in [every::<8, 8>(), every::<8, 16>(), every::<4, 8>()] {
+            assert!(accepted > 1000, "only {accepted} regions were good ones");
+        }
     }
 
     /// A block may not be handed out past the end of the arena.
