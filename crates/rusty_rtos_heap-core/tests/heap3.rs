@@ -202,3 +202,32 @@ fn slots_are_reused_rather_than_accumulated() {
     assert_eq!(heap.live_allocations(), 0);
     assert_eq!(heap.live_bytes(), 0);
 }
+
+/// A caller can see which slot it was given, so "the lowest free one" is part
+/// of the answer and not an accident of how it is looked for. Held against a
+/// plain list of which slots are taken, with frees in every order.
+#[test]
+fn the_slot_given_is_always_the_lowest_free_one() {
+    let mut heap = Heap3::new();
+    let mut held: Vec<Option<rusty_rtos_heap_core::heap3::Handle>> = Vec::new();
+    let mut state = 12345u32;
+    for _ in 0..4000 {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let pick = usize::try_from(state >> 8).unwrap() % 64;
+        if let Some(taken) = held.get_mut(pick).and_then(Option::take) {
+            heap.free(taken).unwrap();
+            // Refused, and it must not disturb where the next one goes.
+            assert_eq!(heap.free(taken), Err(Error::Gone));
+        } else {
+            let lowest = held.iter().position(Option::is_none).unwrap_or(held.len());
+            assert!(heap.alloc(0).is_none());
+            let got = heap.alloc(1).unwrap();
+            assert_eq!(usize::try_from(got.slot()).unwrap(), lowest);
+            if lowest == held.len() {
+                held.push(None);
+            }
+            *held.get_mut(lowest).unwrap() = Some(got);
+        }
+    }
+    assert!(held.len() > 40, "the workload never held many at once");
+}
