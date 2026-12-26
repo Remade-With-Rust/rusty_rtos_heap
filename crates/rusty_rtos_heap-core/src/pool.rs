@@ -14,8 +14,8 @@
 //! size to compare, no block to split, no neighbour to coalesce and no list
 //! to walk — `alloc` is a pop and `free` is a push.
 //!
-//! Measured against the same instrument, in the band the general path is
-//! weakest at:
+//! Measured against the same instrument on 2026-09-21, before `heap_4`'s
+//! 2026-12 rework, in the band the general path is weakest at:
 //!
 //! | | Ir per alloc/free pair |
 //! |---|---:|
@@ -25,15 +25,13 @@
 //!
 //! Flat in size, because nothing here depends on the size.
 //!
-//! # And the gap is WIDER on the part that ships
+//! # And at the width that ships
 //!
 //! Every Kairos target is 32-bit and the machine those numbers were taken on
-//! is not, so they understate the case. Built for `i686-unknown-linux-gnu`,
-//! the same `bench/heap4-ir` workload costs **1.95x** its host figure while
-//! `bench/pool-ir` costs **1.08x** -- because this file indexes with `u16`
-//! and [`crate::Heap4`] carries `u64` offsets, which are two or three
-//! instructions each on a 32-bit register file. On the target the pool is
-//! **73.9%** fewer instructions rather than 55.2%.
+//! is not. On `bench/bands-ir`'s workload with sizes of 256 to 512, the pool is
+//! **63.0%** fewer instructions than [`crate::Heap4`] on the x86-64 host and
+//! **62.5%** fewer built for `i686-unknown-linux-gnu` with `heap_4`'s 8-byte
+//! header, which is the one a 32-bit part has (2026-12-25).
 //!
 //! # The RAM cost is an identity
 //!
@@ -58,7 +56,8 @@
 //!
 //! [`Slot`] carries a generation, and freeing bumps it. A handle to a block
 //! that has since been freed names a generation that no longer exists, so a
-//! double free is [`Error::Gone`] rather than a corrupted free list — the
+//! double free is [`Error::Gone`](rusty_rtos_core::error::Error::Gone) rather
+//! than a corrupted free list — the
 //! same discipline [`crate::Heap4`]'s [`crate::heap4::Block`] uses, and for
 //! the same reason: in a `forbid(unsafe)` crate the handle is the only place
 //! a use-after-free can be caught.
@@ -159,7 +158,9 @@ impl<const BLOCK: usize, const BLOCKS: usize> Pool<BLOCK, BLOCKS> {
     /// A pop. There is no size to compare, no block to split and no list to
     /// walk, which is the entire reason this exists.
     pub fn alloc(&mut self) -> Option<Slot> {
-        let top = self.top.checked_sub(1)?;
+        // An empty pool wraps to the top of the range, which is past the end
+        // of the stack: one bounds check is both questions.
+        let top = self.top.wrapping_sub(1);
         let index = *self.free.get(top)?;
         let at = usize::from(index);
         let generation = *self.generation.get(at)?;
@@ -200,8 +201,9 @@ impl<const BLOCK: usize, const BLOCKS: usize> Pool<BLOCK, BLOCKS> {
         }
         if let Some(cell) = self.free.get_mut(self.top) {
             *cell = slot.index;
+            // `top` has just been shown to be under `BLOCKS`.
+            self.top = self.top.wrapping_add(1);
         }
-        self.top = self.top.saturating_add(1);
         self.frees = self.frees.wrapping_add(1);
         Ok(())
     }

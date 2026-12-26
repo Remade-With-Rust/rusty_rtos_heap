@@ -7,7 +7,7 @@
 //! numbers.
 //!
 //! The band is the one the ask names. `heap4-ir` restricted to `256..=512`
-//! measures **133.04 Ir/op**; every allocation there succeeds, so it is not
+//! measured **133.04 Ir/op** when this was written; every allocation there succeeds, so it is not
 //! measuring a failing allocator. This serves the same pattern with the size
 //! fixed at 512 — the top of that band, and the worst case for a pool, since
 //! a pool pays for the size it was declared with whatever is asked.

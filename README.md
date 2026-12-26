@@ -26,17 +26,17 @@ chosen, the free bytes remaining and the minimum ever free.
   generational handle that refuses a double free, a stale free and an
   interior offset — the last of which `heap_4.c` does not catch.
 - **The RAM cost is an identity**: `total = arena + bookkeeping`, remainder 0,
-  bookkeeping a fixed 56 bytes — asserted by the compiler on all four
-  bare-metal targets, not just measured on the host.
+  bookkeeping fixed at 40 bytes on a 32-bit part and 64 on a 64-bit host. The
+  compiler asserts on all four bare-metal targets that it does not grow with
+  the arena.
 - **And a `Pool`, for the allocation an RTOS actually makes**: one block
-  size, served from a pre-sized arena. **55.2% fewer instructions than
-  `heap_4` on the host and 73.9% fewer at the 32-bit width that ships**, on
+  size, served from a pre-sized arena. **63.0% fewer instructions than
+  `heap_4` on the host and 62.5% fewer at the 32-bit width that ships**, on
   the identical workload with identical allocation and free counts.
 
-**Known gaps.** `heap_3` cannot be proven against the C the way the other
-three are —
-`heap_3` (the seam over `rusty_alloc` small-metal and `esp-alloc`). This crate
-is `heap_4` and the RAM identity. Note also that the kernel does **not need**
+**Known gaps.** `heap_3` is built, but it cannot be proven against the C the
+way the other three are: all it does is forward to somebody else's allocator.
+Note also that the kernel does **not need**
 it: Kairos places every object in an arena declared at compile time, which is
 how the family reached a byte-identical corpus on four architectures with no
 heap at all.
@@ -83,8 +83,8 @@ forced: **2,087 refusals, 784 distinct offsets, minimum-ever-free 1,232 of
 8,192**.
 
 **The RAM table is an identity, not a total.** `total = arena + bookkeeping`,
-remainder **0** on every row, with bookkeeping a fixed **56 bytes** that does
-not grow with the arena. Because a host test cannot measure a target, that same
+remainder **0** on every row, with bookkeeping a fixed **40 bytes** on a
+32-bit part and **64** on a 64-bit host, neither of which grows with the arena. Because a host test cannot measure a target, that same
 identity is a `const` assertion the compiler evaluates on all four bare-metal
 rungs — it cannot be true on the host and quietly false on the chip.
 
@@ -98,7 +98,7 @@ with it.
 **pointers** with a random canary, and it range-checks them. The canary exists
 because a corrupted free-list pointer in C is an arbitrary-write primitive.
 
-**That primitive does not exist here.** This heap holds bounds-checked `u64`
+**That primitive does not exist here.** This heap holds bounds-checked
 offsets in a crate that is `#![forbid(unsafe_code)]`, so a corrupted offset is
 a wrong answer, never a write to an address somebody chose. Transcribing the
 XOR would carry a mitigation across to a bug class the representation already
@@ -233,44 +233,41 @@ and a free of a reused slot are both refused, which `heap_3.c` cannot do at
 all.
 
 **Still open:** nothing in this package. `heap_1`, `heap_3`, `heap_4` and
-`heap_5` are all built. `heap_3` — the seam over
-`rusty_alloc` small-metal and `esp-alloc` — is not here either. This crate is
-`heap_4` and the RAM identity, and nothing else claims to exist.
+`heap_5` are all built, and `Pool` beside them.
 
 ### `Pool`, and the question it declines to answer
 
 `heap_4` answers a general question — any size, any order, coalescing — and
-its cost **is** that generality. Four attempts to make that file 50% faster
-are in the ledger with their numbers, and the decomposition says why none
-could be: the largest identifiable lever is the first-fit walk at 14.8%.
-There is no 50% in that file.
+its cost **is** that generality. It has been made much cheaper since this was
+first written (every step is in the ledger), and it is still a list to walk, a
+block to split and two neighbours to look at.
 
-There is one in the question. TCBs, queue items, timer records and event
-blocks are **one size, known when the system is declared** — which is what
+There is more to be had in the question. TCBs, queue items, timer records and
+event blocks are **one size, known when the system is declared** — which is what
 this package's charter already calls static allocation first-class. A pool
 serves one size from a pre-sized arena, so there is no size to compare, no
 block to split, no neighbour to coalesce and no list to walk. `alloc` is a
 pop and `free` is a push.
 
-Measured on `bench/pool-ir`, which is `bench/heap4-ir` with one thing changed
-— which allocator answers. Same LCG, same seed, same 48-slot pattern, same
-20,000 operations, and **identical allocation and free counts on both arms**
-(10,014 and 9,986), which is what makes the two numbers a comparison rather
-than two numbers:
+Measured on `bench/bands-ir` under callgrind, one binary in which one thing
+changes: which allocator answers. Same LCG, same seed, same 48-slot pattern,
+same 20,000 operations, and **identical allocation and free counts in every
+arm** (10,014 and 9,986), which is what makes the numbers a comparison:
 
 | | Ir total | Ir/op | |
 |---|---:|---:|---|
-| `heap_4`, restricted to 256..=512 | 2,660,831 | 133.04 | |
-| **`Pool<512, 48>`, same workload** | **1,191,428** | **59.57** | **−55.2%** |
+| x86-64: `heap_4`, sizes 256..=512 | 3,177,172 | 158.86 | |
+| **x86-64: `Pool<512, 48>`** | **1,175,234** | **58.76** | **−63.0%** |
+| i686, 8-byte header: `heap_4`, sizes 256..=512 | 3,437,974 | 171.90 | |
+| **i686: `Pool<512, 48>`** | **1,290,524** | **64.53** | **−62.5%** |
 
 512 is the unflattering end to measure at: a pool pays for the size it was
 declared with whatever is asked.
 
-**At the width that actually ships the gap is wider.** Every Kairos target is
-32-bit; the host is not. Built for `i686-unknown-linux-gnu`, `heap4-ir` costs
-**1.95×** its host figure and `pool-ir` only **1.08×** — because a pool
-indexes with `u16` where `heap_4` carries `u64` offsets. On the target,
-`Pool` is **73.9%** fewer instructions.
+**The i686 rows are the ones to size a part by.** Every Kairos target is 32-bit
+and has the 8-byte header; the host is not and does not. The lead was once
+quoted as 73.9% there. That was while `heap_4` carried `u64` offsets, a register
+pair each on such a part, and with the host's 16-byte header.
 
 #### What it costs to have, stated rather than buried
 
@@ -278,7 +275,7 @@ One block size. A capacity fixed at compile time. No coalescing, and no
 borrowing from a neighbour that has room. A pool cannot serve a request it
 was not sized for. That is the whole trade: it is faster **because** the
 question is narrower, not because the allocator is cleverer. It does not
-replace `heap_4` and does not touch it — `heap4.rs` is untouched and its
+replace `heap_4` and shares no code with it, and `heap_4`'s
 byte-exact differential still passes.
 
 #### The RAM cost is an identity here too
@@ -345,17 +342,18 @@ One row, and it is an arithmetic identity rather than a timing:
 | | bytes |
 |---|---:|
 | arena | as declared |
-| bookkeeping | **56**, fixed — it does not grow with the arena |
-| **total** | **arena + 56**, remainder **0** on every row |
+| bookkeeping | **40** on a 32-bit part, **64** on a 64-bit host — it does not grow with the arena |
+| **total** | **arena + bookkeeping**, remainder **0** on every row |
 
 `what_one_allocation_costs_is_the_cs_arithmetic` pins the per-allocation cost
 against the C's own arithmetic rather than against a measurement, because the
 cost of one allocation in `heap_4` IS arithmetic: the header, plus the rounding
 to the alignment.
 
-No cycle counts. Nothing in this crate has been timed on a part, and a
-`Performance` section quoting a number nobody measured is exactly what this
-family's ledger discipline exists to prevent.
+Instruction counts for every allocator here, on rv32imac, are in
+[docs/LEDGER.md](https://github.com/Remade-With-Rust/rusty_rtos_heap/blob/main/docs/LEDGER.md);
+`bench/rv32-ir/run.sh` reproduces them. There are no cycle counts: nothing in
+this crate has been timed on a part.
 
 ## Portability
 

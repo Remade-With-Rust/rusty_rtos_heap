@@ -32,6 +32,8 @@
 
 use rusty_rtos_core::error::{Error, Result};
 
+use crate::arena::Arena;
+
 /// `heap_1.c` over an `N`-byte arena.
 ///
 /// * `ALIGN` is `portBYTE_ALIGNMENT`.
@@ -42,7 +44,7 @@ use rusty_rtos_core::error::{Error, Result};
 pub struct Heap1<const N: usize, const ALIGN: usize> {
     /// The arena. Unlike `heap_4` there are no headers in it — every byte is
     /// either handed out or not yet reached.
-    store: [u8; N],
+    store: Arena<N>,
     /// `xNextFreeByte`.
     next_free: usize,
     /// How many allocations succeeded. The C does not keep this for `heap_1`;
@@ -65,7 +67,7 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            store: [0; N],
+            store: Arena([0; N]),
             next_free: 0,
             allocations: 0,
         }
@@ -81,31 +83,31 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
         // zero when it would wrap, which then fails the `> 0` test below — so
         // an overflowing request is refused rather than wrapping into a small
         // one that fits.
-        let wanted = match wanted.checked_rem(ALIGN) {
-            None | Some(0) => wanted,
-            // `unwrap_or_default` rather than a match, and the default IS
-            // the behaviour: `heapADD_WILL_OVERFLOW` sets the size to zero
-            // when rounding would wrap, and zero then fails the `> 0` test
-            // below. So an overflowing request is refused rather than
-            // wrapping into a small one that happens to fit.
-            Some(remainder) => wanted
-                .checked_add(ALIGN.saturating_sub(remainder))
-                .unwrap_or_default(),
+        let wanted = if ALIGN.is_power_of_two() {
+            // `portBYTE_ALIGNMENT` always is one, and then no remainder has
+            // to be asked about. A request that wraps lands under `ALIGN`,
+            // and the mask makes that the zero `heapADD_WILL_OVERFLOW` sets.
+            wanted.wrapping_add(ALIGN.wrapping_sub(1)) & !ALIGN.wrapping_sub(1)
+        } else {
+            match wanted.checked_rem(ALIGN) {
+                None | Some(0) => wanted,
+                Some(remainder) => wanted
+                    .checked_add(ALIGN.saturating_sub(remainder))
+                    .unwrap_or_default(),
+            }
         };
 
         // `( xWantedSize > 0 ) && !overflow && ( next + wanted < ADJUSTED )`.
         // STRICTLY less than, which is the C's and costs the last byte.
-        if wanted == 0 {
-            return None;
-        }
-        let end = self.next_free.checked_add(wanted)?;
-        if end >= Self::ADJUSTED_SIZE {
-            return None;
-        }
-
+        // `next_free` never passes the adjusted size, so asking it of the room
+        // left is the same question with no sum in it to overflow.
         let offset = self.next_free;
-        self.next_free = end;
-        self.allocations = self.allocations.saturating_add(1);
+        if wanted == 0 || wanted >= Self::ADJUSTED_SIZE.wrapping_sub(offset) {
+            return None;
+        }
+        self.next_free = offset.wrapping_add(wanted);
+        // Each one takes at least a byte, so the count stays under `N`.
+        self.allocations = self.allocations.wrapping_add(1);
         Some(offset as u64)
     }
 
@@ -157,8 +159,13 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
     /// A real address for an offset, for a caller that needs one.
     pub fn address_of(&mut self, offset: u64) -> Option<core::ptr::NonNull<u8>> {
         let at = usize::try_from(offset).ok()?;
-        let byte = self.store.get_mut(at)?;
-        core::ptr::NonNull::new(core::ptr::from_mut(byte))
+        if at >= N {
+            return None;
+        }
+        // Through the slice that starts there. A pointer taken from one byte
+        // is good for that byte alone, and an allocation is more than one.
+        let rest = self.store.0.get_mut(at..)?;
+        Some(core::ptr::NonNull::from(rest).cast())
     }
 
     /// The bytes of an allocation, for a caller that wants to use it.
@@ -168,10 +175,23 @@ impl<const N: usize, const ALIGN: usize> Heap1<N, ALIGN> {
     /// [`Error::InvalidArgument`] when the range is not inside the arena.
     pub fn bytes_mut(&mut self, offset: u64, len: usize) -> Result<&mut [u8]> {
         let at = usize::try_from(offset).map_err(|_| Error::InvalidArgument)?;
-        let end = at.checked_add(len).ok_or(Error::InvalidArgument)?;
-        self.store.get_mut(at..end).ok_or(Error::InvalidArgument)
+        // Two steps, so there is no end to compute and none to overflow.
+        self.store
+            .0
+            .get_mut(at..)
+            .and_then(|rest| rest.get_mut(..len))
+            .ok_or(Error::InvalidArgument)
     }
 }
+
+/// "Ours is aligned by construction", checked on every target the gate builds.
+///
+/// A host cannot see this one: `usize` is eight bytes there, so the struct was
+/// on eight by accident and only on four where it ships.
+const _: () = assert!(
+    align_of::<Heap1<1024, 8>>() >= 8,
+    "heap_1's arena is not on portBYTE_ALIGNMENT"
+);
 
 impl<const N: usize, const ALIGN: usize> Default for Heap1<N, ALIGN> {
     fn default() -> Self {

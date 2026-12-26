@@ -8,7 +8,8 @@
 
 The pure `no_std` core of
 [`rusty_rtos_heap`](https://crates.io/crates/rusty_rtos_heap): FreeRTOS's
-`heap_4` as types and algorithms, with no CPU and no operating system.
+`heap_1`, `heap_3`, `heap_4` and `heap_5` as types and algorithms, and a
+fixed-size `Pool`, with no CPU and no operating system.
 `#![forbid(unsafe_code)]`.
 
 - **`Heap4`**: address-ordered first fit, split only when the remainder is
@@ -16,8 +17,15 @@ The pure `no_std` core of
   after — `heap_4.c`'s rules, transcribed over offsets rather than pointers.
 - **Proven against the C**: 20,000 operations agreeing on the offset first fit
   chose, the free bytes remaining and the minimum ever free.
+- **`Heap5`**: the same free list laid out over several regions, 20,000
+  operations agreeing with the C.
+- **`Heap1`**: allocate-only, 2,000 operations agreeing with the C, 1,973 of
+  them refusals.
+- **`Heap3`** (feature `alloc`): the global allocator behind the same surface.
+- **`Pool`**: one block size, no C original.
 
-**Known gaps.** `heap_1`, `heap_3` and `heap_5` are not written.
+**Known gaps.** `Heap3` has no differential: `heap_3.c` forwards to `malloc`,
+so there is nothing of its own to compare. Its accounting is tested instead.
 
 ## Conformance
 
@@ -52,8 +60,9 @@ heap.free(p);   // coalesces with its neighbours, as `heap_4.c` does
 
 ## Performance
 
-`total = arena + bookkeeping`, remainder **0**, bookkeeping a fixed **56
-bytes** that does not grow with the arena — and because a host test cannot
+`total = arena + bookkeeping`, remainder **0**, bookkeeping a fixed **40
+bytes** on a 32-bit part and **64** on a 64-bit host, which does not grow with
+the arena — and because a host test cannot
 measure a target, the same identity is a `const` assertion the compiler
 evaluates on all four bare-metal rungs.
 
